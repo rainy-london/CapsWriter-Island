@@ -1,0 +1,1541 @@
+//! Native Win32 focus-free layered Dynamic Island window, state machine, and interactions.
+
+use crate::audio_meter::{AudioLevelMeter, BAR_COUNT};
+use crate::config::IslandConfig;
+use crate::controller::{open_path_in_shell, CapsWriterController};
+use crate::discovery::{detect_client_settings, resolve_client_log_path};
+use crate::monitor::{CapsWriterMonitor, MonitorEvent};
+use crate::renderer::{
+    format_idle_label, format_result_pill_title, D2DRenderer, HistoryItem, HitRects, IslandState,
+    RenderSnapshot, CANVAS_H, CANVAS_W, MAX_VISIBLE_HISTORY, PILL_EDGE_PAD,
+};
+use crate::theme::{get_theme, IslandTheme};
+use crate::tray::*;
+use std::collections::VecDeque;
+use std::f32::consts::PI;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
+};
+
+pub const WM_APP_EVENT: u32 = 0x8000 + 201;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const TIMER_ANIM: usize = 1;
+const TIMER_REDISCOVER: usize = 2;
+const TIMER_DEMO_STEP1: usize = 3;
+const TIMER_DEMO_STEP2: usize = 4;
+
+const AUTOSTART_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const AUTOSTART_VALUE: PCWSTR = w!("CapsWriterIsland");
+
+#[derive(Debug)]
+pub enum AppEvent {
+    Monitor(MonitorEvent),
+    Ipc(String),
+    RestartFinished(bool, String),
+}
+
+pub type EventQueue = Arc<Mutex<VecDeque<AppEvent>>>;
+
+pub fn post_app_event(hwnd_raw: isize, queue: &EventQueue, evt: AppEvent) {
+    if let Ok(mut q) = queue.lock() {
+        q.push_back(evt);
+    }
+    unsafe {
+        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub struct IslandApp {
+    hwnd: HWND,
+    config_path: PathBuf,
+    config: IslandConfig,
+    theme: IslandTheme,
+    renderer: D2DRenderer,
+    tray: TrayManager,
+    monitor: CapsWriterMonitor,
+    controller: CapsWriterController,
+    audio_meter: AudioLevelMeter,
+    queue: EventQueue,
+    taskbar_created_msg: u32,
+
+    hotkey_label: String,
+    state: IslandState,
+    log_connected: bool,
+    warning_text: String,
+    busy_text: String,
+    notice_text: String,
+    result_text: String,
+    result_latency: f32,
+    result_refined: bool,
+    history: Vec<HistoryItem>,
+    history_open: bool,
+    history_scroll: usize,
+    demo_active: bool,
+
+    rec_start_ts: Instant,
+    result_remaining_sec: f32,
+    temp_state_until: Option<Instant>,
+    copied_until: Option<Instant>,
+    copied_history_idx: Option<usize>,
+    last_tick: Instant,
+    anim_running: bool,
+
+    cur_pill_w: f32,
+    cur_pill_h: f32,
+    cur_opacity: f32,
+    cur_card_prog: f32,
+    cur_card_w: f32,
+    cur_card_h: f32,
+    spin_angle: f32,
+    pulse_phase: f32,
+    bars: [f32; BAR_COUNT],
+
+    win_x: i32,
+    win_y: i32,
+    expand_upward: bool,
+    hits: HitRects,
+
+    hover_x: f32,
+    hover_y: f32,
+    hovering_surface: bool,
+    tracking_leave: bool,
+    dragging: bool,
+    drag_moved: bool,
+    drag_start_cursor: POINT,
+    drag_start_win: POINT,
+
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
+}
+
+impl IslandApp {
+    pub fn run(
+        config_path: PathBuf,
+        mut config: IslandConfig,
+        initial_cw_dir: Option<PathBuf>,
+        initial_log: Option<PathBuf>,
+        hotkey_label: String,
+        enable_udp_listener: bool,
+        udp_listen_port: u16,
+        udp_control_port: u16,
+        start_demo: bool,
+        ipc_hook: impl FnOnce(isize, EventQueue),
+    ) -> windows::core::Result<()> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+
+        let hinstance = unsafe { GetModuleHandleW(None)? };
+        let class_name = w!("CapsWriterIslandWindowClass");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+
+        let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("CapsWriter-Island"),
+                WS_POPUP,
+                0,
+                0,
+                CANVAS_W as i32,
+                CANVAS_H as i32,
+                None,
+                None,
+                hinstance,
+                None,
+            )?
+        };
+
+        let dpi = unsafe { GetDpiForWindow(hwnd).max(96) as f32 };
+        let renderer = D2DRenderer::new(dpi)?;
+        let tray = TrayManager::new(hwnd);
+
+        let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let hwnd_raw = hwnd.0 as isize;
+        let mon_q = Arc::clone(&queue);
+        let monitor = CapsWriterMonitor::start(
+            initial_log,
+            enable_udp_listener,
+            udp_listen_port,
+            config.udp_control_host.clone(),
+            udp_control_port,
+            move |evt| {
+                post_app_event(hwnd_raw, &mon_q, AppEvent::Monitor(evt));
+            },
+        );
+
+        ipc_hook(hwnd_raw, Arc::clone(&queue));
+
+        if let Some(ref d) = initial_cw_dir {
+            if config.capswriter_dir.is_empty() {
+                config.capswriter_dir = d.to_string_lossy().to_string();
+            }
+        }
+        if !config_path.exists() {
+            config.save(&config_path);
+        }
+
+        let theme = get_theme(&config.theme);
+        let expand_upward = config.position_mode == "bottom_right";
+        let init_opacity = if config.hide_when_idle {
+            0.0
+        } else {
+            config.idle_opacity.clamp(0.25, 1.0)
+        };
+        let audio_meter = AudioLevelMeter::new(config.enable_audio_meter);
+
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let cursor_arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        let cursor_hand = unsafe { LoadCursorW(None, IDC_HAND).unwrap_or_default() };
+
+        let mut app = Box::new(Self {
+            hwnd,
+            config_path,
+            config,
+            theme,
+            renderer,
+            tray,
+            monitor,
+            controller: CapsWriterController::new(),
+            audio_meter,
+            queue,
+            taskbar_created_msg,
+            hotkey_label,
+            state: IslandState::Idle,
+            log_connected: false,
+            warning_text: String::new(),
+            busy_text: String::new(),
+            notice_text: String::new(),
+            result_text: String::new(),
+            result_latency: 0.0,
+            result_refined: false,
+            history: Vec::new(),
+            history_open: false,
+            history_scroll: 0,
+            demo_active: false,
+            rec_start_ts: Instant::now(),
+            result_remaining_sec: 0.0,
+            temp_state_until: None,
+            copied_until: None,
+            copied_history_idx: None,
+            last_tick: Instant::now(),
+            anim_running: false,
+            cur_pill_w: 110.0,
+            cur_pill_h: 28.0,
+            cur_opacity: init_opacity,
+            cur_card_prog: 0.0,
+            cur_card_w: 320.0,
+            cur_card_h: 100.0,
+            spin_angle: 0.0,
+            pulse_phase: 0.0,
+            bars: [0.14; BAR_COUNT],
+            win_x: 0,
+            win_y: 0,
+            expand_upward,
+            hits: HitRects::default(),
+            hover_x: -1.0,
+            hover_y: -1.0,
+            hovering_surface: false,
+            tracking_leave: false,
+            dragging: false,
+            drag_moved: false,
+            drag_start_cursor: POINT::default(),
+            drag_start_win: POINT::default(),
+            cursor_arrow,
+            cursor_hand,
+        });
+
+        let (tw, th) = app.target_pill_size();
+        app.cur_pill_w = tw;
+        app.cur_pill_h = th;
+        app.apply_position_from_config();
+
+        let app_ptr = Box::into_raw(app);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(hwnd, TIMER_REDISCOVER, 4000, None);
+            (*app_ptr).present();
+            if start_demo {
+                (*app_ptr).run_demo_sequence();
+            }
+            trim_working_set();
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            // Reclaim and drop cleanly
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(app_ptr);
+            boxed.monitor.stop();
+            drop(boxed);
+            CoUninitialize();
+        }
+        Ok(())
+    }
+
+    fn primary_work_area() -> RECT {
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return mi.rcWork;
+            }
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    fn apply_position_from_config(&mut self) {
+        let work = Self::primary_work_area();
+        let scale = self.renderer.dpi_scale();
+        let (phys_w, phys_h) = self.renderer.phys_size();
+        let edge_px = (PILL_EDGE_PAD * scale).round() as i32;
+
+        match self.config.position_mode.as_str() {
+            "bottom_right" => {
+                self.expand_upward = true;
+                self.win_x = work.right - phys_w - (12.0 * scale).round() as i32;
+                self.win_y = work.bottom - phys_h - (6.0 * scale).round() as i32;
+            }
+            "custom" => {
+                if let (Some(cx), Some(top)) = (self.config.custom_x, self.config.custom_y) {
+                    let work_h = (work.bottom - work.top) as f32;
+                    self.expand_upward = (top - work.top) as f32 > work_h * 0.62;
+                    self.win_x = cx - phys_w / 2;
+                    if self.expand_upward {
+                        let pill_h_px = (self.cur_pill_h * scale).round() as i32;
+                        self.win_y = top + pill_h_px + edge_px - phys_h;
+                    } else {
+                        self.win_y = top - edge_px;
+                    }
+                } else {
+                    self.expand_upward = false;
+                    self.win_x = work.left + (work.right - work.left - phys_w) / 2;
+                    self.win_y =
+                        work.top + (self.config.top_margin.max(0) as f32 * scale).round() as i32
+                            - edge_px;
+                }
+            }
+            _ => {
+                self.expand_upward = false;
+                self.win_x = work.left + (work.right - work.left - phys_w) / 2;
+                self.win_y =
+                    work.top + (self.config.top_margin.max(0) as f32 * scale).round() as i32
+                        - edge_px;
+            }
+        }
+        self.ensure_animating();
+        self.present();
+    }
+
+    fn save_config(&self) {
+        self.config.save(&self.config_path);
+    }
+
+    fn current_cw_dir(&self) -> Option<PathBuf> {
+        if !self.config.capswriter_dir.is_empty() {
+            let p = PathBuf::from(&self.config.capswriter_dir);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        resolve_client_log_path(&self.config.capswriter_dir, &self.config.log_file).0
+    }
+
+    fn ensure_animating(&mut self) {
+        self.last_tick = Instant::now();
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+            }
+        }
+    }
+
+    fn stop_animating(&mut self) {
+        if self.anim_running {
+            self.anim_running = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+            trim_working_set();
+        }
+    }
+
+    fn target_pill_size(&self) -> (f32, f32) {
+        match self.state {
+            IslandState::Recording => {
+                let badge = if self.hotkey_label.is_empty() {
+                    0.0
+                } else {
+                    (self.hotkey_label.len() as f32 * 7.5 + 12.0).clamp(28.0, 46.0)
+                };
+                (194.0 + badge, 40.0)
+            }
+            IslandState::Transcribing => (132.0, 36.0),
+            IslandState::Result => {
+                let title = format_result_pill_title(self.result_refined, self.result_latency);
+                let w = (self.renderer.measure_pill_text(&title) + 46.0).clamp(136.0, 230.0);
+                (w, 34.0)
+            }
+            IslandState::Warning => {
+                let w = (self.renderer.measure_pill_text(&self.warning_text) + 46.0)
+                    .clamp(142.0, 300.0);
+                (w, 34.0)
+            }
+            IslandState::Busy => {
+                let w = (self.renderer.measure_pill_text(&self.busy_text) + 52.0)
+                    .clamp(156.0, 300.0);
+                (w, 36.0)
+            }
+            IslandState::Notice => {
+                let w = (self.renderer.measure_pill_text(&self.notice_text) + 48.0)
+                    .clamp(136.0, 280.0);
+                (w, 34.0)
+            }
+            IslandState::Idle => {
+                if self.history_open {
+                    let title = format!("识别历史 ({})", self.history.len());
+                    let w = (self.renderer.measure_pill_text(&title) + 34.0).max(128.0);
+                    (w, 34.0)
+                } else {
+                    let label = format_idle_label(&self.hotkey_label, self.history.len());
+                    let w = (self.renderer.measure_pill_text(&label) + 34.0).clamp(86.0, 176.0);
+                    (w, 28.0)
+                }
+            }
+        }
+    }
+
+    fn target_card_size(&self) -> (f32, f32, bool) {
+        if self.history_open {
+            let visible = self.history.len().clamp(1, MAX_VISIBLE_HISTORY);
+            let h = if self.history.is_empty() {
+                102.0
+            } else {
+                44.0 + visible as f32 * 40.0
+            };
+            return (396.0, h.min(344.0), true);
+        }
+        if self.state == IslandState::Result && !self.result_text.is_empty() {
+            let pad_x = 18.0;
+            let single = self.renderer.measure_body_single_line(&self.result_text)
+                + pad_x * 2.0
+                + 12.0;
+            let cw = single.clamp(276.0, 420.0);
+            let bh = self
+                .renderer
+                .measure_body_wrapped_height(&self.result_text, cw - pad_x * 2.0)
+                .clamp(24.0, 142.0);
+            let ch = 16.0 + bh + 44.0;
+            return (cw, ch, true);
+        }
+        (self.cur_card_w, self.cur_card_h, false)
+    }
+
+    fn target_opacity(&self) -> f32 {
+        if self.state != IslandState::Idle
+            || self.history_open
+            || self.hovering_surface
+            || self.dragging
+        {
+            return 1.0;
+        }
+        if self.config.hide_when_idle {
+            return 0.0;
+        }
+        self.config.idle_opacity.clamp(0.25, 1.0)
+    }
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
+        self.last_tick = now;
+
+        if matches!(self.state, IslandState::Warning | IslandState::Notice) {
+            if let Some(until) = self.temp_state_until {
+                if now >= until {
+                    self.state = IslandState::Idle;
+                    self.temp_state_until = None;
+                }
+            }
+        }
+
+        if self.state == IslandState::Result && self.config.result_duration_sec > 0.0 {
+            if !self.hovering_surface {
+                self.result_remaining_sec -= dt;
+                if self.result_remaining_sec <= 0.0 {
+                    self.state = IslandState::Idle;
+                }
+            }
+        }
+
+        if let Some(until) = self.copied_until {
+            if now >= until {
+                self.copied_until = None;
+                self.copied_history_idx = None;
+            }
+        }
+
+        let (tgt_pw, tgt_ph) = self.target_pill_size();
+        let ease = 1.0 - (-16.0 * dt).exp();
+        self.cur_pill_w += (tgt_pw - self.cur_pill_w) * ease;
+        self.cur_pill_h += (tgt_ph - self.cur_pill_h) * ease;
+
+        let tgt_op = self.target_opacity();
+        let op_ease = 1.0 - (-12.0 * dt).exp();
+        self.cur_opacity += (tgt_op - self.cur_opacity) * op_ease;
+
+        let (tgt_cw, tgt_ch, show_card) = self.target_card_size();
+        let tgt_prog = if show_card { 1.0 } else { 0.0 };
+        let card_ease = 1.0 - (-15.0 * dt).exp();
+        self.cur_card_prog += (tgt_prog - self.cur_card_prog) * card_ease;
+        if show_card {
+            self.cur_card_w += (tgt_cw - self.cur_card_w) * ease;
+            self.cur_card_h += (tgt_ch - self.cur_card_h) * ease;
+        }
+
+        if self.state == IslandState::Recording {
+            self.pulse_phase = (self.pulse_phase + dt * 4.2) % (2.0 * PI);
+            self.bars = self.audio_meter.sample_bars(self.demo_active);
+        } else if matches!(self.state, IslandState::Transcribing | IslandState::Busy) {
+            self.spin_angle = (self.spin_angle + dt * 310.0) % 360.0;
+        }
+
+        self.present();
+
+        let settled = self.state == IslandState::Idle
+            && !self.history_open
+            && self.copied_until.is_none()
+            && (self.cur_pill_w - tgt_pw).abs() < 0.35
+            && (self.cur_pill_h - tgt_ph).abs() < 0.35
+            && (self.cur_opacity - tgt_op).abs() < 0.01
+            && (self.cur_card_prog - tgt_prog).abs() < 0.01;
+
+        if settled {
+            self.cur_pill_w = tgt_pw;
+            self.cur_pill_h = tgt_ph;
+            self.cur_opacity = tgt_op;
+            self.cur_card_prog = tgt_prog;
+            self.present();
+            self.stop_animating();
+        }
+    }
+
+    fn present(&mut self) {
+        let now = Instant::now();
+        let dots_phase = (now.elapsed().as_millis() / 330) as usize
+            + (self.spin_angle as usize / 95);
+        let snap = RenderSnapshot {
+            theme: self.theme,
+            state: self.state,
+            log_connected: self.log_connected,
+            hotkey_label: &self.hotkey_label,
+            warning_text: &self.warning_text,
+            busy_text: &self.busy_text,
+            notice_text: &self.notice_text,
+            result_text: &self.result_text,
+            result_latency: self.result_latency,
+            result_refined: self.result_refined,
+            result_duration_sec: self.config.result_duration_sec,
+            result_remaining_sec: self.result_remaining_sec,
+            history: &self.history,
+            history_open: self.history_open,
+            history_scroll: self.history_scroll,
+            cur_pill_w: self.cur_pill_w,
+            cur_pill_h: self.cur_pill_h,
+            cur_opacity: self.cur_opacity,
+            cur_card_prog: self.cur_card_prog,
+            cur_card_w: self.cur_card_w,
+            cur_card_h: self.cur_card_h,
+            expand_upward: self.expand_upward,
+            pulse_phase: self.pulse_phase,
+            spin_angle: self.spin_angle,
+            rec_elapsed_sec: self.rec_start_ts.elapsed().as_secs() as u32,
+            dots_phase,
+            bars: self.bars,
+            hover_x: self.hover_x,
+            hover_y: self.hover_y,
+            hovering_surface: self.hovering_surface,
+            copied_active: self.copied_until.map(|u| now < u).unwrap_or(false),
+            copied_history_idx: self.copied_history_idx,
+        };
+        self.hits = self
+            .renderer
+            .render_and_present(self.hwnd, self.win_x, self.win_y, &snap);
+    }
+
+    // ---------- State transitions ----------
+
+    fn on_recording_started(&mut self, hotkey: String) {
+        if !hotkey.is_empty() && self.config.hotkey_label.is_empty() {
+            self.hotkey_label = hotkey;
+        }
+        self.history_open = false;
+        self.state = IslandState::Recording;
+        self.rec_start_ts = Instant::now();
+        self.audio_meter.start();
+        self.tray.set_state(TrayState::Recording);
+        self.ensure_animating();
+    }
+
+    fn on_recording_cancelled(&mut self) {
+        self.audio_meter.stop();
+        if self.state == IslandState::Recording {
+            self.state = IslandState::Idle;
+        }
+        self.tray.set_state(TrayState::Idle);
+        self.ensure_animating();
+    }
+
+    fn on_transcribing_started(&mut self) {
+        self.audio_meter.stop();
+        self.history_open = false;
+        self.state = IslandState::Transcribing;
+        self.tray.set_state(TrayState::Transcribing);
+        self.ensure_animating();
+    }
+
+    fn on_result_received(&mut self, text: String, latency: f32) {
+        self.audio_meter.stop();
+        let clean = text.trim().to_string();
+        if clean.is_empty() {
+            self.on_warning("未检测到语音".into(), 1.5);
+            return;
+        }
+        self.result_text = clean.clone();
+        self.result_latency = latency;
+        self.result_refined = false;
+        self.history_open = false;
+        self.state = IslandState::Result;
+        self.result_remaining_sec = self.config.result_duration_sec;
+
+        self.history.insert(
+            0,
+            HistoryItem {
+                text: clean,
+                timestamp: current_hms(),
+                latency,
+                refined: false,
+            },
+        );
+        let limit = self.config.history_limit.max(1);
+        if self.history.len() > limit {
+            self.history.truncate(limit);
+        }
+        self.history_scroll = 0;
+        self.tray.set_state(TrayState::Idle);
+        self.ensure_animating();
+    }
+
+    fn on_result_refined(&mut self, text: String) {
+        let clean = text.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.result_text = clean.clone();
+        self.result_refined = true;
+        if let Some(first) = self.history.first_mut() {
+            first.text = clean;
+            first.refined = true;
+        }
+        self.ensure_animating();
+    }
+
+    fn on_warning(&mut self, msg: String, duration_sec: f32) {
+        self.audio_meter.stop();
+        self.warning_text = msg;
+        self.state = IslandState::Warning;
+        self.temp_state_until = Some(Instant::now() + Duration::from_secs_f32(duration_sec));
+        self.tray.set_state(TrayState::Warning);
+        self.ensure_animating();
+    }
+
+    fn on_busy(&mut self, msg: String) {
+        self.audio_meter.stop();
+        self.history_open = false;
+        self.busy_text = msg;
+        self.state = IslandState::Busy;
+        self.tray.set_state(TrayState::Transcribing);
+        self.ensure_animating();
+    }
+
+    fn on_notice(&mut self, msg: String, duration_sec: f32) {
+        self.audio_meter.stop();
+        self.history_open = false;
+        self.notice_text = msg;
+        self.state = IslandState::Notice;
+        self.temp_state_until = Some(Instant::now() + Duration::from_secs_f32(duration_sec));
+        self.tray.set_state(TrayState::Idle);
+        self.ensure_animating();
+    }
+
+    fn toggle_history(&mut self) {
+        if matches!(
+            self.state,
+            IslandState::Recording | IslandState::Transcribing | IslandState::Busy
+        ) {
+            return;
+        }
+        self.history_open = !self.history_open;
+        if self.history_open {
+            self.state = IslandState::Idle;
+            self.history_scroll = 0;
+        }
+        self.ensure_animating();
+    }
+
+    fn dismiss_card(&mut self) {
+        self.history_open = false;
+        if matches!(
+            self.state,
+            IslandState::Result | IslandState::Warning | IslandState::Notice
+        ) {
+            self.state = IslandState::Idle;
+        }
+        self.ensure_animating();
+    }
+
+    fn run_demo_sequence(&mut self) {
+        self.demo_active = true;
+        let hk = self.hotkey_label.clone();
+        self.on_recording_started(hk);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_DEMO_STEP1, 2800, None);
+        }
+    }
+
+    fn drain_app_events(&mut self) {
+        let drained: Vec<AppEvent> = {
+            let Ok(mut q) = self.queue.lock() else {
+                return;
+            };
+            q.drain(..).collect()
+        };
+
+        for evt in drained {
+            match evt {
+                AppEvent::Monitor(me) => match me {
+                    MonitorEvent::RecordingStart { hotkey } => self.on_recording_started(hotkey),
+                    MonitorEvent::RecordingCancel => self.on_recording_cancelled(),
+                    MonitorEvent::TranscribingStart => self.on_transcribing_started(),
+                    MonitorEvent::Result { text, latency } => self.on_result_received(text, latency),
+                    MonitorEvent::ResultRefined { text } => self.on_result_refined(text),
+                    MonitorEvent::Warning { message } => {
+                        if !self.controller.is_busy() {
+                            self.on_warning(message, 2.6);
+                        }
+                    }
+                    MonitorEvent::ServerConnected => {
+                        self.tray.set_state(TrayState::Idle);
+                    }
+                    MonitorEvent::StatusChanged { connected, label } => {
+                        self.log_connected = connected;
+                        self.tray.set_status(label);
+                        self.present();
+                    }
+                },
+                AppEvent::Ipc(cmd) => {
+                    if cmd == "QUIT" {
+                        self.quit();
+                        return;
+                    } else if cmd == "PING" {
+                        self.on_notice("CapsWriter-Island 运行中".into(), 1.8);
+                    }
+                }
+                AppEvent::RestartFinished(ok, msg) => {
+                    if ok {
+                        self.on_notice(msg, 2.4);
+                    } else {
+                        self.on_warning(msg, 3.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn trigger_restart(&mut self, include_server: bool) {
+        let hwnd_raw = self.hwnd.0 as isize;
+        let q_done = Arc::clone(&self.queue);
+        let dir = self.current_cw_dir();
+        let mut started_label = None;
+        self.controller.restart(
+            dir,
+            include_server,
+            |label| {
+                started_label = Some(label);
+            },
+            move |ok, msg| {
+                post_app_event(hwnd_raw, &q_done, AppEvent::RestartFinished(ok, msg));
+            },
+        );
+        if let Some(label) = started_label {
+            self.on_busy(label);
+        }
+    }
+
+    fn open_cw_file(&mut self, rel: &str) {
+        let Some(cw) = self.current_cw_dir() else {
+            self.on_warning("未找到 CapsWriter 目录".into(), 2.4);
+            return;
+        };
+        let target = if rel == "." { cw } else { cw.join(rel) };
+        if !open_path_in_shell(&target) {
+            self.on_warning(format!("未找到：{rel}"), 2.4);
+        }
+    }
+
+    fn show_menu_at_cursor(&mut self) {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let cmd = self.tray.show_context_menu(
+            pt,
+            &self.config,
+            is_autostart_enabled(),
+            self.controller.is_busy(),
+        );
+        self.handle_menu_command(cmd);
+    }
+
+    fn handle_menu_command(&mut self, cmd: u32) {
+        match cmd {
+            CMD_TOGGLE_HISTORY => self.toggle_history(),
+            CMD_OPEN_HOT => self.open_cw_file("hot.txt"),
+            CMD_OPEN_HOT_RULE => self.open_cw_file("hot-rule.txt"),
+            CMD_OPEN_HOT_SERVER => self.open_cw_file("hot-server.txt"),
+            CMD_OPEN_CFG_CLIENT => self.open_cw_file("config_client.py"),
+            CMD_OPEN_CFG_SERVER => self.open_cw_file("config_server.py"),
+            CMD_OPEN_CW_DIR => self.open_cw_file("."),
+            CMD_RESTART_ALL => self.trigger_restart(true),
+            CMD_RESTART_CLIENT => self.trigger_restart(false),
+            CMD_DEMO => self.run_demo_sequence(),
+            CMD_POS_TOP_CENTER => {
+                self.config.position_mode = "top_center".into();
+                self.config.custom_x = None;
+                self.config.custom_y = None;
+                self.apply_position_from_config();
+                self.save_config();
+            }
+            CMD_POS_BOTTOM_RIGHT => {
+                self.config.position_mode = "bottom_right".into();
+                self.config.custom_x = None;
+                self.config.custom_y = None;
+                self.apply_position_from_config();
+                self.save_config();
+            }
+            CMD_THEME_DARK => {
+                self.config.theme = "dark".into();
+                self.theme = get_theme("dark");
+                self.save_config();
+                self.present();
+            }
+            CMD_THEME_LIGHT => {
+                self.config.theme = "light".into();
+                self.theme = get_theme("light");
+                self.save_config();
+                self.present();
+            }
+            CMD_DUR_3 => {
+                self.config.result_duration_sec = 3.0;
+                self.save_config();
+            }
+            CMD_DUR_5 => {
+                self.config.result_duration_sec = 5.0;
+                self.save_config();
+            }
+            CMD_DUR_8 => {
+                self.config.result_duration_sec = 8.0;
+                self.save_config();
+            }
+            CMD_DUR_0 => {
+                self.config.result_duration_sec = 0.0;
+                self.save_config();
+            }
+            CMD_TOGGLE_HIDE_IDLE => {
+                self.config.hide_when_idle = !self.config.hide_when_idle;
+                self.save_config();
+                self.ensure_animating();
+            }
+            CMD_TOGGLE_AUDIO_METER => {
+                self.config.enable_audio_meter = !self.config.enable_audio_meter;
+                self.audio_meter.set_enabled(self.config.enable_audio_meter);
+                self.save_config();
+            }
+            CMD_TOGGLE_AUTOSTART => {
+                let target = !is_autostart_enabled();
+                let _ = set_autostart(target);
+            }
+            CMD_SELECT_DIR => {
+                if let Some(dir) = pick_folder_dialog(self.hwnd) {
+                    self.config.capswriter_dir = dir.to_string_lossy().to_string();
+                    self.config.log_file.clear();
+                    self.save_config();
+                    let hints = detect_client_settings(Some(&dir));
+                    if !hints.hotkey.is_empty() && self.config.hotkey_label.is_empty() {
+                        self.hotkey_label = hints.hotkey;
+                    }
+                    self.monitor
+                        .set_log_path(Some(dir.join("logs").join("client_latest.log")));
+                    self.present();
+                }
+            }
+            CMD_QUIT => self.quit(),
+            _ => {}
+        }
+    }
+
+    fn try_rediscover(&mut self) {
+        if let Some(p) = self.monitor.current_log_path() {
+            if p.exists() {
+                return;
+            }
+        }
+        let (found_dir, found_log) =
+            resolve_client_log_path(&self.config.capswriter_dir, &self.config.log_file);
+        if let Some(ref log) = found_log {
+            if log.exists() {
+                if let Some(ref d) = found_dir {
+                    if self.config.capswriter_dir.is_empty() {
+                        self.config.capswriter_dir = d.to_string_lossy().to_string();
+                        self.save_config();
+                    }
+                    let hints = detect_client_settings(Some(d));
+                    if !hints.hotkey.is_empty() && self.config.hotkey_label.is_empty() {
+                        self.hotkey_label = hints.hotkey;
+                    }
+                }
+                self.monitor.set_log_path(found_log);
+            }
+        }
+    }
+
+    fn quit(&mut self) {
+        self.audio_meter.stop();
+        self.monitor.stop();
+        self.tray.remove();
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    // ---------- Pointer input (DIP coordinates) ----------
+
+    fn lparam_to_dip(&self, lparam: LPARAM) -> (f32, f32) {
+        let px = (lparam.0 & 0xFFFF) as i16 as f32;
+        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let s = self.renderer.dpi_scale();
+        (px / s, py / s)
+    }
+
+    fn is_inside_surface(&self, x: f32, y: f32) -> bool {
+        self.hits.pill.contains(x, y) || self.hits.card.contains(x, y)
+    }
+
+    fn is_over_interactive(&self, x: f32, y: f32) -> bool {
+        self.hits.pill.contains(x, y)
+            || self.hits.copy_btn.contains(x, y)
+            || self.hits.close_btn.contains(x, y)
+            || self.hits.clear_btn.contains(x, y)
+            || self.hits.history_rows.iter().any(|(_, r)| r.contains(x, y))
+    }
+
+    fn copy_text(&mut self, text: &str, history_idx: Option<usize>) {
+        copy_to_clipboard(text);
+        self.copied_until = Some(Instant::now() + Duration::from_millis(1500));
+        self.copied_history_idx = history_idx;
+        self.ensure_animating();
+    }
+
+    fn on_mouse_move(&mut self, lparam: LPARAM) {
+        if !self.tracking_leave {
+            self.tracking_leave = true;
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+
+        if self.dragging {
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            let dx = cur.x - self.drag_start_cursor.x;
+            let dy = cur.y - self.drag_start_cursor.y;
+            if dx.abs() + dy.abs() > 4 {
+                self.drag_moved = true;
+            }
+            self.win_x = self.drag_start_win.x + dx;
+            self.win_y = self.drag_start_win.y + dy;
+            self.present();
+            return;
+        }
+
+        let (x, y) = self.lparam_to_dip(lparam);
+        self.hover_x = x;
+        self.hover_y = y;
+
+        let inside = self.is_inside_surface(x, y);
+        if inside != self.hovering_surface {
+            self.hovering_surface = inside;
+            self.ensure_animating();
+        }
+        self.present();
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.tracking_leave = false;
+        self.hover_x = -1.0;
+        self.hover_y = -1.0;
+        if self.hovering_surface {
+            self.hovering_surface = false;
+            self.ensure_animating();
+        }
+        self.present();
+    }
+
+    fn on_lbutton_down(&mut self, lparam: LPARAM) {
+        let (x, y) = self.lparam_to_dip(lparam);
+
+        if self.hits.close_btn.contains(x, y) {
+            self.dismiss_card();
+            return;
+        }
+        if self.hits.copy_btn.contains(x, y) && !self.result_text.is_empty() {
+            let txt = self.result_text.clone();
+            self.copy_text(&txt, None);
+            return;
+        }
+        if self.hits.clear_btn.contains(x, y) && self.history_open {
+            self.history.clear();
+            self.history_scroll = 0;
+            self.present();
+            return;
+        }
+        for &(idx, rect) in &self.hits.history_rows {
+            if rect.contains(x, y) {
+                if let Some(item) = self.history.get(idx) {
+                    let txt = item.text.clone();
+                    self.copy_text(&txt, Some(idx));
+                }
+                return;
+            }
+        }
+        if self.hits.pill.contains(x, y) {
+            self.dragging = true;
+            self.drag_moved = false;
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+                SetCapture(self.hwnd);
+            }
+            self.drag_start_cursor = cur;
+            self.drag_start_win = POINT {
+                x: self.win_x,
+                y: self.win_y,
+            };
+        }
+    }
+
+    fn on_lbutton_up(&mut self) {
+        if !self.dragging {
+            return;
+        }
+        self.dragging = false;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+
+        if self.drag_moved {
+            self.finalize_drag_position();
+            return;
+        }
+
+        if self.config.enable_udp_control
+            && matches!(self.state, IslandState::Idle | IslandState::Recording)
+            && !self.history_open
+        {
+            let cmd = if self.state == IslandState::Recording {
+                "STOP"
+            } else {
+                "START"
+            };
+            self.monitor.send_udp_control(cmd);
+        } else {
+            self.toggle_history();
+        }
+    }
+
+    fn on_lbutton_dblclk(&mut self, lparam: LPARAM) {
+        let (x, y) = self.lparam_to_dip(lparam);
+        if self.hits.pill.contains(x, y) {
+            self.config.position_mode = "top_center".into();
+            self.config.custom_x = None;
+            self.config.custom_y = None;
+            self.apply_position_from_config();
+            self.save_config();
+        }
+    }
+
+    fn on_mouse_wheel(&mut self, wparam: WPARAM) {
+        if !self.history_open {
+            return;
+        }
+        let delta = ((wparam.0 >> 16) as u16) as i16;
+        let max_scroll = self.history.len().saturating_sub(MAX_VISIBLE_HISTORY);
+        if delta > 0 {
+            self.history_scroll = self.history_scroll.saturating_sub(1);
+        } else {
+            self.history_scroll = (self.history_scroll + 1).min(max_scroll);
+        }
+        self.present();
+    }
+
+    fn finalize_drag_position(&mut self) {
+        let work = Self::primary_work_area();
+        let scale = self.renderer.dpi_scale();
+        let (_, phys_h) = self.renderer.phys_size();
+        let edge_px = (PILL_EDGE_PAD * scale).round() as i32;
+
+        let pill_screen_cx = self.win_x + (self.hits.pill.cx() * scale).round() as i32;
+        let pill_screen_top = self.win_y + (self.hits.pill.y * scale).round() as i32;
+        let center_x = work.left + (work.right - work.left) / 2;
+
+        // Magnetic snap to top-center Dynamic Island zone
+        if (pill_screen_cx - center_x).abs() < (44.0 * scale) as i32
+            && (pill_screen_top - work.top).abs() < (48.0 * scale) as i32
+        {
+            self.config.position_mode = "top_center".into();
+            self.config.custom_x = None;
+            self.config.custom_y = None;
+            self.apply_position_from_config();
+            self.save_config();
+            return;
+        }
+
+        let work_h = (work.bottom - work.top) as f32;
+        let want_upward = (pill_screen_top - work.top) as f32 > work_h * 0.62;
+        if want_upward != self.expand_upward {
+            self.expand_upward = want_upward;
+            if want_upward {
+                let pill_h_px = (self.cur_pill_h * scale).round() as i32;
+                self.win_y = pill_screen_top + pill_h_px + edge_px - phys_h;
+            } else {
+                self.win_y = pill_screen_top - edge_px;
+            }
+        }
+
+        self.config.position_mode = "custom".into();
+        self.config.custom_x = Some(pill_screen_cx);
+        self.config.custom_y = Some(pill_screen_top);
+        self.save_config();
+        self.present();
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut IslandApp;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+
+    if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
+        app.tray.add();
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_APP_EVENT => {
+            app.drain_app_events();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_ANIM => app.on_tick(),
+                TIMER_REDISCOVER => app.try_rediscover(),
+                TIMER_DEMO_STEP1 => {
+                    let _ = KillTimer(hwnd, TIMER_DEMO_STEP1);
+                    if app.demo_active {
+                        app.on_transcribing_started();
+                        SetTimer(hwnd, TIMER_DEMO_STEP2, 850, None);
+                    }
+                }
+                TIMER_DEMO_STEP2 => {
+                    let _ = KillTimer(hwnd, TIMER_DEMO_STEP2);
+                    if app.demo_active {
+                        app.demo_active = false;
+                        let msg = format!(
+                            "CapsWriter-Island 已就绪，按 {} 说话即可查看实时状态与识别结果。",
+                            app.hotkey_label
+                        );
+                        app.on_result_received(msg, 0.14);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let sub = (lparam.0 & 0xFFFF) as u32;
+            if sub == WM_LBUTTONUP {
+                app.toggle_history();
+            } else if sub == WM_RBUTTONUP {
+                app.show_menu_at_cursor();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            app.on_mouse_move(lparam);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            app.on_mouse_leave();
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let cursor = if app.is_over_interactive(app.hover_x, app.hover_y) {
+                    app.cursor_hand
+                } else {
+                    app.cursor_arrow
+                };
+                SetCursor(cursor);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            app.on_lbutton_down(lparam);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            app.on_lbutton_up();
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            app.on_lbutton_dblclk(lparam);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = app.lparam_to_dip(lparam);
+            if app.is_inside_surface(x, y) {
+                app.show_menu_at_cursor();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            app.on_mouse_wheel(wparam);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                let _ = app.renderer.set_dpi(new_dpi);
+                app.apply_position_from_config();
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            app.quit();
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Win32 OS utilities ----------
+
+fn current_hms() -> String {
+    unsafe {
+        let st = GetLocalTime();
+        format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+    }
+}
+
+fn trim_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+fn copy_to_clipboard(text: &str) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                // CF_UNICODETEXT = 13
+                let _ = SetClipboardData(13, windows::Win32::Foundation::HANDLE(hmem.0));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+pub fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_SUBKEY, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let ok = RegQueryValueExW(hkey, AUTOSTART_VALUE, None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let cmd = format!("\"{}\"", exe.display());
+    let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+    wide.push(0);
+    let raw_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            AUTOSTART_SUBKEY,
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let ok = if enabled {
+            RegSetValueExW(hkey, AUTOSTART_VALUE, 0, REG_SZ, Some(raw_bytes)).is_ok()
+        } else {
+            let _ = RegDeleteValueW(hkey, AUTOSTART_VALUE);
+            true
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let mut opts = dialog.GetOptions().ok()?;
+        opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(opts).ok()?;
+        dialog.SetTitle(w!("选择 CapsWriter-Offline 安装目录")).ok()?;
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        path_str.map(PathBuf::from)
+    }
+}
+
+/// Offline Direct2D visual snapshot helper (`--snapshot <dir>`) for visual QC.
+pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
+    let mut renderer = D2DRenderer::new(144.0)?; // 150% HiDPI crisp test
+    let dark = get_theme("dark");
+    let light = get_theme("light");
+    let history = vec![
+        HistoryItem {
+            text: "下午三点开同步会，记得把最新的接口文档发到群里。".into(),
+            timestamp: "14:22:10".into(),
+            latency: 0.14,
+            refined: false,
+        },
+        HistoryItem {
+            text: "右键悬浮窗可以直接打开热词文件，也可以快速重启客户端。".into(),
+            timestamp: "14:19:45".into(),
+            latency: 0.12,
+            refined: false,
+        },
+        HistoryItem {
+            text: "帮我查一下下周去上海的高铁票，尽量选上午十点左右的。".into(),
+            timestamp: "14:15:18".into(),
+            latency: 0.15,
+            refined: false,
+        },
+    ];
+
+    // 1. Recording pill
+    let snap_rec = RenderSnapshot {
+        theme: dark,
+        state: IslandState::Recording,
+        log_connected: true,
+        hotkey_label: "Caps",
+        warning_text: "",
+        busy_text: "",
+        notice_text: "",
+        result_text: "",
+        result_latency: 0.0,
+        result_refined: false,
+        result_duration_sec: 5.0,
+        result_remaining_sec: 5.0,
+        history: &history,
+        history_open: false,
+        history_scroll: 0,
+        cur_pill_w: 222.0,
+        cur_pill_h: 40.0,
+        cur_opacity: 1.0,
+        cur_card_prog: 0.0,
+        cur_card_w: 360.0,
+        cur_card_h: 100.0,
+        expand_upward: false,
+        pulse_phase: 1.2,
+        spin_angle: 0.0,
+        rec_elapsed_sec: 12,
+        dots_phase: 2,
+        bars: [0.22, 0.45, 0.72, 0.94, 0.68, 0.88, 0.62, 0.38, 0.24],
+        hover_x: -1.0,
+        hover_y: -1.0,
+        hovering_surface: false,
+        copied_active: false,
+        copied_history_idx: None,
+    };
+    renderer.render_to_surface(&snap_rec);
+    renderer.save_preview_bmp(&out_dir.join("rust_01_recording.bmp"), 226, 232, 240, 82.0);
+
+    // 2. Result Dark
+    let res_text = "下午三点开同步会，记得把最新的接口文档发到群里，顺便确认一下上线时间。";
+    let cw = (renderer.measure_body_single_line(res_text) + 48.0).clamp(276.0, 420.0);
+    let bh = renderer
+        .measure_body_wrapped_height(res_text, cw - 36.0)
+        .clamp(24.0, 142.0);
+    let ch = 16.0 + bh + 44.0;
+    let pw = (renderer.measure_pill_text("识别完成 · 0.14s") + 46.0).clamp(136.0, 230.0);
+    let snap_res = RenderSnapshot {
+        state: IslandState::Result,
+        result_text: res_text,
+        result_latency: 0.14,
+        result_remaining_sec: 3.5,
+        cur_pill_w: pw,
+        cur_pill_h: 34.0,
+        cur_card_prog: 1.0,
+        cur_card_w: cw,
+        cur_card_h: ch,
+        ..snap_rec
+    };
+    renderer.render_to_surface(&snap_res);
+    renderer.save_preview_bmp(&out_dir.join("rust_02_result_dark.bmp"), 226, 232, 240, 195.0);
+
+    // 3. History Drawer Dark
+    let snap_hist = RenderSnapshot {
+        state: IslandState::Idle,
+        history_open: true,
+        cur_pill_w: 138.0,
+        cur_pill_h: 34.0,
+        cur_card_prog: 1.0,
+        cur_card_w: 396.0,
+        cur_card_h: 44.0 + 3.0 * 40.0,
+        copied_active: true,
+        copied_history_idx: Some(1),
+        ..snap_rec
+    };
+    renderer.render_to_surface(&snap_hist);
+    renderer.save_preview_bmp(&out_dir.join("rust_03_history_dark.bmp"), 226, 232, 240, 245.0);
+
+    // 4. Light theme Result on dark backdrop
+    let snap_light = RenderSnapshot {
+        theme: light,
+        ..snap_res
+    };
+    renderer.render_to_surface(&snap_light);
+    renderer.save_preview_bmp(&out_dir.join("rust_04_result_light.bmp"), 26, 31, 42, 195.0);
+
+    Ok(())
+}

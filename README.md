@@ -1,0 +1,68 @@
+# CapsWriter-Island
+
+[CapsWriter-Offline](https://github.com/HaujetZhao/CapsWriter-Offline) 的 Windows 桌面悬浮状态栏，使用 Rust 编写（Win32、Direct2D、WASAPI），单文件约 460 KB，免安装。
+
+![演示](assets/demo.gif)
+
+## 简介
+
+CapsWriter-Offline 默认无界面后台运行。日常使用时，如果快捷键没有键盘指示灯，或者采用单击切换录音模式，不太容易确认当前是否正在录音和识别；说话时光标没有落在输入框内，识别出的文字也容易丢失。
+
+CapsWriter-Island 作为独立工具在后台配合运行，不修改 CapsWriter-Offline 的任何文件。它通过读取客户端日志监听录音与识别状态，在屏幕顶部或自定义位置显示实时状态、麦克风波形和识别结果，同时保留最近 20 条记录供随时复制。
+
+![状态与主题](assets/preview.png)
+
+## 功能说明
+
+- **自动关联目录**：启动时自动检测运行中的 `start_client.exe`，获取安装目录与快捷键配置，无锁轮询 `logs/client_latest.log`（兼容日志截断轮转）。如果已在 CapsWriter 中开启 `udp_broadcast` 或 `udp_control`，也会自动联动。
+- **录音与结果展示**：待机时收起为小胶囊（支持待机自动隐藏），录音时展开显示实时音量波形与计时，识别完成后弹出结果气泡，支持鼠标悬停暂停关闭和一键复制。麦克风仅在录音期间以 WASAPI 共享模式短暂采样，待机时不占用设备。
+- **不抢占输入焦点**：窗口使用 `WS_EX_NOACTIVATE` 并拦截 `WM_MOUSEACTIVATE`，弹出、复制、查看历史和拖拽都不会打断当前软件的输入光标。
+- **历史记录与右键菜单**：左键单击胶囊可展开最近 20 条识别记录，点击任意一条即可复制到剪贴板。右键胶囊或托盘图标可直接打开 `hot.txt`、`hot-rule.txt` 等热词与配置文件，也支持一键重启 CapsWriter 客户端或全部服务。
+- **轻量常驻**：不依赖外部运行库，动画收敛后自动停帧并释放工作集内存，待机 CPU 占用接近 0%。内置单实例保护，支持开机自启和 `--toggle` 开关模式。
+
+![右键菜单与常用操作](assets/menu_hotword.png)
+
+## 使用方法
+
+### 直接下载
+
+在 [Releases](https://github.com/rainy-london/CapsWriter-Island/releases) 下载 `CapsWriter-Island.exe`，保持 CapsWriter-Offline 运行，双击即可使用。配置文件 `config.json` 会保存在同目录。
+
+常用启动参数如下：
+
+```powershell
+CapsWriter-Island.exe                            # 正常启动
+CapsWriter-Island.exe --toggle                   # 已运行时退出，未运行时启动（适合做桌面开关快捷方式）
+CapsWriter-Island.exe --demo                     # 启动后播放一次演示动画
+CapsWriter-Island.exe --capswriter-dir "D:\..."  # 手动指定 CapsWriter-Offline 目录
+```
+
+### 从源码编译
+
+需要 Rust（`stable-x86_64-pc-windows-msvc`）与 MSVC 构建工具：
+
+```powershell
+git clone https://github.com/rainy-london/CapsWriter-Island.git
+cd CapsWriter-Island
+cargo test
+cargo build --release
+```
+
+编译产物位于 `target\release\CapsWriter-Island.exe`。
+
+## 交互方式
+
+| 操作 | 说明 |
+| :--- | :--- |
+| 左键单击胶囊 | 展开或收起识别历史（开启 `udp_control` 时直接启停录音） |
+| 左键拖拽胶囊 | 移动到任意位置，拖到顶部中央会自动吸附对齐 |
+| 左键双击胶囊 | 恢复到顶部居中位置 |
+| 右键胶囊 / 托盘图标 | 编辑词库与配置、重启 CapsWriter、切换主题/位置/待机隐藏/开机自启 |
+
+## 配置文件
+
+首次运行会自动生成 `config.json`，常用选项均可在右键菜单中直接调整，字段说明参考 [config.example.json](config.example.json)。
+
+## 开源协议
+
+[MIT License](LICENSE)

@@ -1,0 +1,7 @@
+/target/
+/dist/
+Cargo.lock
+
+# Local runtime configuration (keep config.example.json tracked)
+config.json
+*.log
