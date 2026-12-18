@@ -8,6 +8,7 @@ mod instance_lock;
 mod menu;
 mod monitor;
 mod renderer;
+mod sound;
 mod theme;
 mod tray;
 mod window;

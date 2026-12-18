@@ -1,18 +1,18 @@
-# CapsWriter-Island v0.1.0
+# CapsWriter-Island v0.2.0
 
-[CapsWriter-Offline](https://github.com/HaujetZhao/CapsWriter-Offline) 的 Windows 桌面悬浮状态栏，使用 Rust（Win32 + Direct2D + WASAPI）编写，免安装单文件约 460 KB。
+本次更新主要补齐了界面样式与日常多屏、长文本场景下的使用细节，并接入了 GitHub Actions 云端自动构建。
 
-## 主要功能
+## 更新内容
 
-- 自动查找运行中的 `CapsWriter-Offline` 目录与快捷键配置，无锁监听 `client_latest.log`，不改动原程序文件
-- 录音时展开胶囊显示 WASAPI 实时音量波形与计时，识别完成后弹出结果气泡，支持悬停暂停关闭和一键复制
-- 窗口启用 `WS_EX_NOACTIVATE` 并拦截 `WM_MOUSEACTIVATE`，不抢占当前输入框焦点
-- 左键单击胶囊查看最近 20 条识别记录，点击即复制
-- 右键菜单支持直接打开 `hot.txt`、`hot-rule.txt` 等配置文件，支持一键重启客户端或全部服务
-- 支持暗黑/浅色主题、顶部居中/右下角/自由拖拽、待机自动隐藏、开机自启与 `--toggle` 开关模式
+- **现代圆角磨砂右键菜单**：使用 Direct2D 自绘弹出菜单与悬停子菜单替换原生 Win32 菜单，跟随暗黑/浅色主题变化，靠近屏幕边缘自动翻转。
+- **全屏场景自动避让**：检测到当前屏幕前台处于全屏视频、游戏或演示文稿时，待机胶囊自动临时隐身，退出全屏恢复；按快捷键录音时照常弹出（可在右键菜单开关）。
+- **多显示器跟随活动屏幕**：在顶部居中或右下角模式下，悬浮窗自动跟随当前活动窗口所在的显示器，并适配不同屏幕的独立 DPI 缩放（可在右键菜单开关）。
+- **长文本气泡滚轮查看**：识别出较长段落时，将鼠标移到结果气泡上可直接滚轮上下翻看全文（右侧附带精简滚动条，滚动时自动重置关闭倒计时）。
+- **可选录音提示音**：新增纯内存合成的短促柔和开始/结束提示音，默认关闭，可在右键菜单一键开启。
+- **GitHub Actions 云端构建**：Release 附件中的 `CapsWriter-Island.exe` 与 `.sha256` 校验文件由 GitHub 官方环境自动测试并编译生成。
 
 ## 使用方式
 
-1. 下载下方附件中的 `CapsWriter-Island.exe`（Windows 10/11 64 位，免安装）。
+1. 下载下方附件中的 `CapsWriter-Island.exe`（Windows 10/11 64 位，免安装，约 490 KB）。
 2. 启动 `CapsWriter-Offline` 后双击运行即可自动连接，配置保存在同目录的 `config.json`。
 3. 如需一键开关，可为 `CapsWriter-Island.exe` 创建桌面快捷方式并在目标末尾加上 `--toggle`。

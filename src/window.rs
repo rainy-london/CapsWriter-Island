@@ -8,8 +8,9 @@ use crate::menu::{build_island_menu_items, show_modern_context_menu};
 use crate::monitor::{CapsWriterMonitor, MonitorEvent};
 use crate::renderer::{
     format_idle_label, format_result_pill_title, D2DRenderer, HistoryItem, HitRects, IslandState,
-    RenderSnapshot, CANVAS_H, CANVAS_W, MAX_VISIBLE_HISTORY, PILL_EDGE_PAD,
+    RenderSnapshot, CANVAS_H, CANVAS_W, MAX_VISIBLE_HISTORY, PILL_EDGE_PAD, RESULT_BODY_MAX_H,
 };
+use crate::sound;
 use crate::theme::{get_theme, IslandTheme};
 use crate::tray::*;
 use std::collections::VecDeque;
@@ -20,7 +21,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -39,7 +41,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -48,14 +51,15 @@ use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW,
+    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND,
+    MA_NOACTIVATE, MSG, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_EVENT: u32 = 0x8000 + 201;
@@ -65,6 +69,7 @@ const TIMER_ANIM: usize = 1;
 const TIMER_REDISCOVER: usize = 2;
 const TIMER_DEMO_STEP1: usize = 3;
 const TIMER_DEMO_STEP2: usize = 4;
+const TIMER_ENV_CHECK: usize = 5;
 
 const AUTOSTART_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const AUTOSTART_VALUE: PCWSTR = w!("CapsWriterIsland");
@@ -109,6 +114,8 @@ pub struct IslandApp {
     result_text: String,
     result_latency: f32,
     result_refined: bool,
+    result_scroll: f32,
+    result_max_scroll: f32,
     history: Vec<HistoryItem>,
     history_open: bool,
     history_scroll: usize,
@@ -134,6 +141,8 @@ pub struct IslandApp {
 
     win_x: i32,
     win_y: i32,
+    current_monitor: HMONITOR,
+    fullscreen_occluded: bool,
     expand_upward: bool,
     hits: HitRects,
 
@@ -264,6 +273,8 @@ impl IslandApp {
             result_text: String::new(),
             result_latency: 0.0,
             result_refined: false,
+            result_scroll: 0.0,
+            result_max_scroll: 0.0,
             history: Vec::new(),
             history_open: false,
             history_scroll: 0,
@@ -286,6 +297,8 @@ impl IslandApp {
             bars: [0.14; BAR_COUNT],
             win_x: 0,
             win_y: 0,
+            current_monitor: primary_monitor_handle(),
+            fullscreen_occluded: false,
             expand_upward,
             hits: HitRects::default(),
             hover_x: -1.0,
@@ -310,6 +323,8 @@ impl IslandApp {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetTimer(hwnd, TIMER_REDISCOVER, 4000, None);
+            SetTimer(hwnd, TIMER_ENV_CHECK, 450, None);
+            (*app_ptr).refresh_environment();
             (*app_ptr).present();
             if start_demo {
                 (*app_ptr).run_demo_sequence();
@@ -332,27 +347,32 @@ impl IslandApp {
         Ok(())
     }
 
-    fn primary_work_area() -> RECT {
-        unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                return mi.rcWork;
-            }
-        }
-        RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        }
+    fn work_area_for(&self, hmon: HMONITOR) -> RECT {
+        monitor_info_rect(hmon).0
+    }
+
+    fn active_work_area(&self) -> RECT {
+        self.work_area_for(self.current_monitor)
     }
 
     fn apply_position_from_config(&mut self) {
-        let work = Self::primary_work_area();
+        let target_mon = if self.config.follow_active_monitor && self.config.position_mode != "custom"
+        {
+            active_monitor_handle(self.hwnd)
+        } else if self.config.position_mode == "custom" {
+            if let (Some(cx), Some(top)) = (self.config.custom_x, self.config.custom_y) {
+                unsafe { MonitorFromPoint(POINT { x: cx, y: top }, MONITOR_DEFAULTTONEAREST) }
+            } else {
+                primary_monitor_handle()
+            }
+        } else {
+            primary_monitor_handle()
+        };
+        self.current_monitor = target_mon;
+        let mon_dpi = monitor_dpi(target_mon);
+        let _ = self.renderer.set_dpi(mon_dpi);
+
+        let work = self.active_work_area();
         let scale = self.renderer.dpi_scale();
         let (phys_w, phys_h) = self.renderer.phys_size();
         let edge_px = (PILL_EDGE_PAD * scale).round() as i32;
@@ -392,6 +412,48 @@ impl IslandApp {
         }
         self.ensure_animating();
         self.present();
+    }
+
+    fn refresh_environment(&mut self) {
+        if self.dragging {
+            return;
+        }
+        // 1. Follow active monitor across multi-monitor setups (when using top_center / bottom_right)
+        if self.config.follow_active_monitor && self.config.position_mode != "custom" {
+            let active_mon = active_monitor_handle(self.hwnd);
+            if active_mon != self.current_monitor {
+                self.current_monitor = active_mon;
+                let mon_dpi = monitor_dpi(active_mon);
+                let _ = self.renderer.set_dpi(mon_dpi);
+                let work = self.active_work_area();
+                let scale = self.renderer.dpi_scale();
+                let (phys_w, phys_h) = self.renderer.phys_size();
+                let edge_px = (PILL_EDGE_PAD * scale).round() as i32;
+                if self.config.position_mode == "bottom_right" {
+                    self.expand_upward = true;
+                    self.win_x = work.right - phys_w - (12.0 * scale).round() as i32;
+                    self.win_y = work.bottom - phys_h - (6.0 * scale).round() as i32;
+                } else {
+                    self.expand_upward = false;
+                    self.win_x = work.left + (work.right - work.left - phys_w) / 2;
+                    self.win_y =
+                        work.top + (self.config.top_margin.max(0) as f32 * scale).round() as i32
+                            - edge_px;
+                }
+                self.present();
+            }
+        }
+
+        // 2. Detect fullscreen exclusive/borderless window on our current monitor
+        let occluded = if self.config.auto_hide_fullscreen {
+            is_fullscreen_on_monitor(self.hwnd, self.current_monitor)
+        } else {
+            false
+        };
+        if occluded != self.fullscreen_occluded {
+            self.fullscreen_occluded = occluded;
+            self.ensure_animating();
+        }
     }
 
     fn save_config(&self) {
@@ -489,14 +551,39 @@ impl IslandApp {
                 + pad_x * 2.0
                 + 12.0;
             let cw = single.clamp(276.0, 420.0);
-            let bh = self
+            let full_h = self
                 .renderer
-                .measure_body_wrapped_height(&self.result_text, cw - pad_x * 2.0)
-                .clamp(24.0, 142.0);
-            let ch = 16.0 + bh + 44.0;
+                .measure_body_wrapped_height(&self.result_text, cw - pad_x * 2.0);
+            let visible_h = full_h.clamp(24.0, RESULT_BODY_MAX_H);
+            let ch = 16.0 + visible_h + 44.0;
             return (cw, ch, true);
         }
         (self.cur_card_w, self.cur_card_h, false)
+    }
+
+    fn recompute_result_scroll_bounds(&mut self) {
+        if self.result_text.is_empty() {
+            self.result_scroll = 0.0;
+            self.result_max_scroll = 0.0;
+            return;
+        }
+        let pad_x = 18.0;
+        let single = self.renderer.measure_body_single_line(&self.result_text) + pad_x * 2.0 + 12.0;
+        let cw = single.clamp(276.0, 420.0);
+        let raw_h = self
+            .renderer
+            .measure_body_wrapped_height(&self.result_text, cw - pad_x * 2.0);
+        if raw_h > RESULT_BODY_MAX_H + 2.0 {
+            // Re-measure accounting for 10px scrollbar gutter
+            let full_h = self
+                .renderer
+                .measure_body_wrapped_height(&self.result_text, cw - pad_x * 2.0 - 10.0);
+            let viewport_h = RESULT_BODY_MAX_H + 6.0;
+            self.result_max_scroll = (full_h - viewport_h + 6.0).max(0.0);
+        } else {
+            self.result_max_scroll = 0.0;
+        }
+        self.result_scroll = self.result_scroll.clamp(0.0, self.result_max_scroll);
     }
 
     fn target_opacity(&self) -> f32 {
@@ -507,7 +594,9 @@ impl IslandApp {
         {
             return 1.0;
         }
-        if self.config.hide_when_idle {
+        if self.config.hide_when_idle
+            || (self.config.auto_hide_fullscreen && self.fullscreen_occluded)
+        {
             return 0.0;
         }
         self.config.idle_opacity.clamp(0.25, 1.0)
@@ -605,6 +694,8 @@ impl IslandApp {
             result_refined: self.result_refined,
             result_duration_sec: self.config.result_duration_sec,
             result_remaining_sec: self.result_remaining_sec,
+            result_scroll: self.result_scroll,
+            result_max_scroll: self.result_max_scroll,
             history: &self.history,
             history_open: self.history_open,
             history_scroll: self.history_scroll,
@@ -634,6 +725,7 @@ impl IslandApp {
     // ---------- State transitions ----------
 
     fn on_recording_started(&mut self, hotkey: String) {
+        self.refresh_environment();
         if !hotkey.is_empty() && self.config.hotkey_label.is_empty() {
             self.hotkey_label = hotkey;
         }
@@ -641,6 +733,9 @@ impl IslandApp {
         self.state = IslandState::Recording;
         self.rec_start_ts = Instant::now();
         self.audio_meter.start();
+        if self.config.enable_sound_cue && !self.demo_active {
+            sound::play_start_cue();
+        }
         self.tray.set_state(TrayState::Recording);
         self.ensure_animating();
     }
@@ -658,6 +753,9 @@ impl IslandApp {
         self.audio_meter.stop();
         self.history_open = false;
         self.state = IslandState::Transcribing;
+        if self.config.enable_sound_cue && !self.demo_active {
+            sound::play_stop_cue();
+        }
         self.tray.set_state(TrayState::Transcribing);
         self.ensure_animating();
     }
@@ -672,6 +770,8 @@ impl IslandApp {
         self.result_text = clean.clone();
         self.result_latency = latency;
         self.result_refined = false;
+        self.result_scroll = 0.0;
+        self.recompute_result_scroll_bounds();
         self.history_open = false;
         self.state = IslandState::Result;
         self.result_remaining_sec = self.config.result_duration_sec;
@@ -701,6 +801,7 @@ impl IslandApp {
         }
         self.result_text = clean.clone();
         self.result_refined = true;
+        self.recompute_result_scroll_bounds();
         if let Some(first) = self.history.first_mut() {
             first.text = clean;
             first.refined = true;
@@ -926,10 +1027,28 @@ impl IslandApp {
                 self.save_config();
                 self.ensure_animating();
             }
+            CMD_TOGGLE_FULLSCREEN_HIDE => {
+                self.config.auto_hide_fullscreen = !self.config.auto_hide_fullscreen;
+                self.save_config();
+                self.refresh_environment();
+                self.ensure_animating();
+            }
+            CMD_TOGGLE_FOLLOW_MONITOR => {
+                self.config.follow_active_monitor = !self.config.follow_active_monitor;
+                self.save_config();
+                self.apply_position_from_config();
+            }
             CMD_TOGGLE_AUDIO_METER => {
                 self.config.enable_audio_meter = !self.config.enable_audio_meter;
                 self.audio_meter.set_enabled(self.config.enable_audio_meter);
                 self.save_config();
+            }
+            CMD_TOGGLE_SOUND_CUE => {
+                self.config.enable_sound_cue = !self.config.enable_sound_cue;
+                self.save_config();
+                if self.config.enable_sound_cue {
+                    sound::play_start_cue();
+                }
             }
             CMD_TOGGLE_AUTOSTART => {
                 let target = !is_autostart_enabled();
@@ -1153,30 +1272,52 @@ impl IslandApp {
     }
 
     fn on_mouse_wheel(&mut self, wparam: WPARAM) {
-        if !self.history_open {
-            return;
-        }
         let delta = ((wparam.0 >> 16) as u16) as i16;
-        let max_scroll = self.history.len().saturating_sub(MAX_VISIBLE_HISTORY);
-        if delta > 0 {
-            self.history_scroll = self.history_scroll.saturating_sub(1);
-        } else {
-            self.history_scroll = (self.history_scroll + 1).min(max_scroll);
+        if self.history_open {
+            let max_scroll = self.history.len().saturating_sub(MAX_VISIBLE_HISTORY);
+            if delta > 0 {
+                self.history_scroll = self.history_scroll.saturating_sub(1);
+            } else {
+                self.history_scroll = (self.history_scroll + 1).min(max_scroll);
+            }
+            self.present();
+        } else if self.state == IslandState::Result && self.result_max_scroll > 0.0 {
+            let step = 38.0;
+            if delta > 0 {
+                self.result_scroll = (self.result_scroll - step).max(0.0);
+            } else {
+                self.result_scroll = (self.result_scroll + step).min(self.result_max_scroll);
+            }
+            if self.config.result_duration_sec > 0.0 {
+                self.result_remaining_sec = self.config.result_duration_sec;
+            }
+            self.present();
         }
-        self.present();
     }
 
     fn finalize_drag_position(&mut self) {
-        let work = Self::primary_work_area();
         let scale = self.renderer.dpi_scale();
         let (_, phys_h) = self.renderer.phys_size();
         let edge_px = (PILL_EDGE_PAD * scale).round() as i32;
 
         let pill_screen_cx = self.win_x + (self.hits.pill.cx() * scale).round() as i32;
         let pill_screen_top = self.win_y + (self.hits.pill.y * scale).round() as i32;
+
+        // Detect whichever monitor the user dragged the pill onto
+        let drop_mon = unsafe {
+            MonitorFromPoint(
+                POINT {
+                    x: pill_screen_cx,
+                    y: pill_screen_top,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        };
+        self.current_monitor = drop_mon;
+        let work = self.work_area_for(drop_mon);
         let center_x = work.left + (work.right - work.left) / 2;
 
-        // Magnetic snap to top-center Dynamic Island zone
+        // Magnetic snap to top-center Dynamic Island zone of the dropped monitor
         if (pill_screen_cx - center_x).abs() < (44.0 * scale) as i32
             && (pill_screen_top - work.top).abs() < (48.0 * scale) as i32
         {
@@ -1235,6 +1376,7 @@ unsafe extern "system" fn wnd_proc(
             match wparam.0 {
                 TIMER_ANIM => app.on_tick(),
                 TIMER_REDISCOVER => app.try_rediscover(),
+                TIMER_ENV_CHECK => app.refresh_environment(),
                 TIMER_DEMO_STEP1 => {
                     let _ = KillTimer(hwnd, TIMER_DEMO_STEP1);
                     if app.demo_active {
@@ -1330,6 +1472,101 @@ unsafe extern "system" fn wnd_proc(
 }
 
 // ---------- Win32 OS utilities ----------
+
+fn primary_monitor_handle() -> HMONITOR {
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+fn monitor_info_rect(hmon: HMONITOR) -> (RECT, RECT) {
+    unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return (mi.rcWork, mi.rcMonitor);
+        }
+    }
+    let fallback = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    (fallback, fallback)
+}
+
+fn monitor_dpi(hmon: HMONITOR) -> f32 {
+    unsafe {
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x >= 96
+        {
+            return dpi_x as f32;
+        }
+    }
+    96.0
+}
+
+fn is_shell_or_self_window(hwnd: HWND, own_hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || hwnd == own_hwnd {
+        return true;
+    }
+    unsafe {
+        if hwnd == GetDesktopWindow() || hwnd == GetShellWindow() || !IsWindowVisible(hwnd).as_bool()
+        {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf) as usize;
+        let cls = String::from_utf16_lossy(&buf[..len]);
+        matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "CapsWriterIslandMenuClass"
+                | "CapsWriterIslandWindowClass"
+        )
+    }
+}
+
+fn active_monitor_handle(own_hwnd: HWND) -> HMONITOR {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !is_shell_or_self_window(fg, own_hwnd) {
+            return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
+        primary_monitor_handle()
+    }
+}
+
+fn is_fullscreen_on_monitor(own_hwnd: HWND, target_mon: HMONITOR) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if is_shell_or_self_window(fg, own_hwnd) {
+            return false;
+        }
+        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if fg_mon != target_mon {
+            return false;
+        }
+        let mut fg_rc = RECT::default();
+        if GetWindowRect(fg, &mut fg_rc).is_err() {
+            return false;
+        }
+        let (_, mon_rc) = monitor_info_rect(fg_mon);
+        fg_rc.left <= mon_rc.left + 2
+            && fg_rc.top <= mon_rc.top + 2
+            && fg_rc.right >= mon_rc.right - 2
+            && fg_rc.bottom >= mon_rc.bottom - 2
+    }
+}
 
 fn current_hms() -> String {
     unsafe {
@@ -1469,6 +1706,8 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         result_refined: false,
         result_duration_sec: 5.0,
         result_remaining_sec: 5.0,
+        result_scroll: 0.0,
+        result_max_scroll: 0.0,
         history: &history,
         history_open: false,
         history_scroll: 0,
@@ -1539,6 +1778,28 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
     };
     renderer.render_to_surface(&snap_light);
     renderer.save_preview_bmp(&out_dir.join("rust_04_result_light.bmp"), 26, 31, 42, 195.0);
+
+    // 5. Long scrollable text result card (Dark)
+    let long_text = "这是一段用于测试长文本滚动显示的示例语音内容。在实际使用语音输入写方案、整理会议纪要或者给 AI 提复杂需求时，经常会一口气说上两三百个字。以前结果卡片最多只能展示五六行，后面的字会被省略号截断，现在只要把鼠标移到卡片上滚动滚轮，就可以直接通读全文，同时自动暂停倒计时，右侧也会出现细长的滚动条提示当前阅读进度，确认无误后再点复制或者直接继续下一句。顺便再补充几句测试超长段落的滚轮平滑裁剪效果，保证上下边界整齐利落，不会出现文字溢出卡片或遮挡底部操作栏的情况。";
+    let lcw = 420.0f32;
+    let full_h = renderer.measure_body_wrapped_height(long_text, lcw - 46.0);
+    let max_scroll = (full_h - (RESULT_BODY_MAX_H + 6.0) + 6.0).max(0.0);
+    let snap_long = RenderSnapshot {
+        state: IslandState::Result,
+        result_text: long_text,
+        result_latency: 0.21,
+        result_remaining_sec: 4.2,
+        result_scroll: max_scroll * 0.35,
+        result_max_scroll: max_scroll,
+        cur_pill_w: pw,
+        cur_pill_h: 34.0,
+        cur_card_prog: 1.0,
+        cur_card_w: lcw,
+        cur_card_h: 16.0 + RESULT_BODY_MAX_H + 44.0,
+        ..snap_rec
+    };
+    renderer.render_to_surface(&snap_long);
+    renderer.save_preview_bmp(&out_dir.join("rust_05_long_scroll.bmp"), 226, 232, 240, 290.0);
 
     Ok(())
 }

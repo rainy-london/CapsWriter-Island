@@ -36,6 +36,9 @@ pub const CMD_DUR_0: u32 = 1043;
 pub const CMD_TOGGLE_HIDE_IDLE: u32 = 1050;
 pub const CMD_TOGGLE_AUDIO_METER: u32 = 1051;
 pub const CMD_TOGGLE_AUTOSTART: u32 = 1052;
+pub const CMD_TOGGLE_FULLSCREEN_HIDE: u32 = 1053;
+pub const CMD_TOGGLE_FOLLOW_MONITOR: u32 = 1054;
+pub const CMD_TOGGLE_SOUND_CUE: u32 = 1055;
 pub const CMD_SELECT_DIR: u32 = 1060;
 pub const CMD_QUIT: u32 = 1099;
 

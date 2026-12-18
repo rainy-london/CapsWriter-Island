@@ -45,6 +45,7 @@ pub const CANVAS_H: f32 = 440.0;
 pub const PILL_EDGE_PAD: f32 = 14.0;
 pub const CARD_GAP: f32 = 8.0;
 pub const MAX_VISIBLE_HISTORY: usize = 7;
+pub const RESULT_BODY_MAX_H: f32 = 132.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandState {
@@ -145,6 +146,8 @@ pub struct RenderSnapshot<'a> {
     pub result_refined: bool,
     pub result_duration_sec: f32,
     pub result_remaining_sec: f32,
+    pub result_scroll: f32,
+    pub result_max_scroll: f32,
     pub history: &'a [HistoryItem],
     pub history_open: bool,
     pub history_scroll: usize,
@@ -178,6 +181,7 @@ pub struct D2DRenderer {
     fmt_badge: IDWriteTextFormat,
     fmt_timer: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
+    fmt_body_scroll: IDWriteTextFormat,
     fmt_row: IDWriteTextFormat,
     fmt_meta: IDWriteTextFormat,
     fmt_meta_center: IDWriteTextFormat,
@@ -268,6 +272,16 @@ impl D2DRenderer {
                 true,
                 true,
             )?;
+            let fmt_body_scroll = make_format(
+                &dwrite_factory,
+                w!("Microsoft YaHei UI"),
+                13.2,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true,
+                false,
+            )?;
             let fmt_row = make_format(
                 &dwrite_factory,
                 w!("Microsoft YaHei UI"),
@@ -312,6 +326,7 @@ impl D2DRenderer {
                 fmt_badge_right,
                 fmt_timer,
                 fmt_body,
+                fmt_body_scroll,
                 fmt_row,
                 fmt_meta,
                 fmt_meta_center,
@@ -364,7 +379,8 @@ impl D2DRenderer {
     }
 
     pub fn measure_body_wrapped_height(&self, text: &str, max_w: f32) -> f32 {
-        self.measure_text_size(text, &self.fmt_body, max_w, 180.0).1
+        self.measure_text_size(text, &self.fmt_body_scroll, max_w, 3000.0)
+            .1
     }
 
     fn measure_text_size(
@@ -1106,19 +1122,80 @@ impl D2DRenderer {
         );
 
         let pad_x = 18.0;
+        let scrollable = snap.result_max_scroll > 1.0;
+        let scroll_bar_reserve = if scrollable { 10.0 } else { 0.0 };
         let body_rect = RectF::new(
             rect.x + pad_x,
             rect.y + 14.0,
-            rect.w - pad_x * 2.0,
+            rect.w - pad_x * 2.0 - scroll_bar_reserve,
             (rect.h - 54.0).max(20.0),
         );
-        self.draw_text(
-            snap.result_text,
-            &self.fmt_body,
-            body_rect,
-            theme.text_primary,
-            opacity,
-        );
+
+        if scrollable {
+            let wide: Vec<u16> = snap.result_text.encode_utf16().collect();
+            if let (Ok(layout), Some(brush)) = (
+                self.dwrite_factory.CreateTextLayout(
+                    &wide,
+                    &self.fmt_body_scroll,
+                    body_rect.w,
+                    3000.0,
+                ),
+                self.brush(theme.text_primary, opacity),
+            ) {
+                self.rt.PushAxisAlignedClip(
+                    &body_rect.to_d2d(),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+                self.rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: body_rect.x,
+                        y: body_rect.y - snap.result_scroll,
+                    },
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+                self.rt.PopAxisAlignedClip();
+            }
+
+            // Sleek minimal vertical scrollbar thumb on the right edge
+            let track_x = rect.right() - 10.0;
+            let track_y = body_rect.y + 2.0;
+            let track_h = (body_rect.h - 4.0).max(24.0);
+            let total_h = body_rect.h + snap.result_max_scroll;
+            let thumb_h = (track_h * (body_rect.h / total_h)).clamp(22.0, track_h);
+            let ratio = (snap.result_scroll / snap.result_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_y + (track_h - thumb_h) * ratio;
+
+            if let Some(track_b) = self.brush(theme.divider, 0.55 * opacity) {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: RectF::new(track_x, track_y, 3.0, track_h).to_d2d(),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &track_b,
+                );
+            }
+            if let Some(thumb_b) = self.brush(theme.text_muted, 0.72 * opacity) {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: RectF::new(track_x, thumb_y, 3.0, thumb_h).to_d2d(),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &thumb_b,
+                );
+            }
+        } else {
+            self.draw_text(
+                snap.result_text,
+                &self.fmt_body,
+                body_rect,
+                theme.text_primary,
+                opacity,
+            );
+        }
 
         let footer_y = rect.bottom() - 36.0;
         if let Some(div) = self.brush(theme.divider, opacity) {
@@ -1143,7 +1220,9 @@ impl D2DRenderer {
             meta.push_str(&format!(" · {:.2}s", snap.result_latency));
         }
         if snap.hovering_surface && snap.result_duration_sec > 0.0 {
-            meta.push_str(" · 已暂停关闭");
+            meta.push_str(" · 已暂停");
+        } else if scrollable {
+            meta.push_str(" · 滚轮翻看");
         }
         self.draw_text(
             &meta,
