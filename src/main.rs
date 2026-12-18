@@ -5,6 +5,7 @@ mod config;
 mod controller;
 mod discovery;
 mod instance_lock;
+mod menu;
 mod monitor;
 mod renderer;
 mod theme;
@@ -71,6 +72,7 @@ fn main() {
     // Offline visual QC mode
     if let Some(dir) = args.snapshot_dir {
         let _ = render_qc_snapshots(&dir);
+        let _ = menu::render_menu_qc_snapshots(&dir);
         return;
     }
 

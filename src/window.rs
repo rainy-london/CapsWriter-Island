@@ -4,6 +4,7 @@ use crate::audio_meter::{AudioLevelMeter, BAR_COUNT};
 use crate::config::IslandConfig;
 use crate::controller::{open_path_in_shell, CapsWriterController};
 use crate::discovery::{detect_client_settings, resolve_client_log_path};
+use crate::menu::{build_island_menu_items, show_modern_context_menu};
 use crate::monitor::{CapsWriterMonitor, MonitorEvent};
 use crate::renderer::{
     format_idle_label, format_result_pill_title, D2DRenderer, HistoryItem, HitRects, IslandState,
@@ -855,12 +856,14 @@ impl IslandApp {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let cmd = self.tray.show_context_menu(
-            pt,
+        let items = build_island_menu_items(
+            self.tray.status_text(),
+            self.log_connected,
             &self.config,
             is_autostart_enabled(),
             self.controller.is_busy(),
         );
+        let cmd = show_modern_context_menu(self.hwnd, pt, self.theme, items);
         self.handle_menu_command(cmd);
     }
 
