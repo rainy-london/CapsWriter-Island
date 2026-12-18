@@ -58,12 +58,14 @@ pub enum IslandState {
     Notice,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HistoryItem {
     pub text: String,
     pub timestamp: String,
+    #[serde(default)]
     #[allow(dead_code)]
     pub latency: f32,
+    #[serde(default)]
     pub refined: bool,
 }
 
@@ -1344,8 +1346,14 @@ impl D2DRenderer {
         );
 
         let header_h = 38.0;
+        let scrollable = snap.history.len() > MAX_VISIBLE_HISTORY;
+        let hint = if scrollable {
+            "点击复制 · 滚轮查看更多"
+        } else {
+            "点击任意一条即可复制到剪贴板"
+        };
         self.draw_text(
-            "点击任意一条即可复制到剪贴板",
+            hint,
             &self.fmt_meta,
             RectF::new(rect.x + 16.0, rect.y, rect.w - 120.0, header_h),
             theme.text_muted,
@@ -1425,10 +1433,11 @@ impl D2DRenderer {
         let max_scroll = snap.history.len().saturating_sub(MAX_VISIBLE_HISTORY);
         let start = snap.history_scroll.min(max_scroll);
         let end = (start + MAX_VISIBLE_HISTORY).min(snap.history.len());
+        let right_pad = if scrollable { 15.0 } else { 8.0 };
 
         for idx in start..end {
             let item = &snap.history[idx];
-            let row_rect = RectF::new(rect.x + 8.0, y, rect.w - 16.0, row_h - 2.0);
+            let row_rect = RectF::new(rect.x + 8.0, y, rect.w - 8.0 - right_pad, row_h - 2.0);
             hits.history_rows.push((idx, row_rect));
 
             if row_rect.contains(snap.hover_x, snap.hover_y) {
@@ -1478,6 +1487,41 @@ impl D2DRenderer {
             y += row_h;
         }
 
+        if scrollable {
+            let track_x = rect.right() - 9.0;
+            let track_y = rect.y + header_h + 6.0;
+            let track_h = (rect.bottom() - track_y - 8.0).max(24.0);
+            let total = snap.history.len() as f32;
+            let thumb_h = (track_h * (MAX_VISIBLE_HISTORY as f32 / total)).clamp(20.0, track_h);
+            let ratio = if max_scroll > 0 {
+                (start as f32 / max_scroll as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_y = track_y + (track_h - thumb_h) * ratio;
+
+            if let Some(track_b) = self.brush(theme.divider, 0.55 * opacity) {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: RectF::new(track_x, track_y, 3.0, track_h).to_d2d(),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &track_b,
+                );
+            }
+            if let Some(thumb_b) = self.brush(theme.text_muted, 0.72 * opacity) {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: RectF::new(track_x, thumb_y, 3.0, thumb_h).to_d2d(),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &thumb_b,
+                );
+            }
+        }
+
         self.rt.PopAxisAlignedClip();
     }
 
@@ -1512,7 +1556,9 @@ pub fn format_idle_label(hotkey: &str, history_len: usize) -> String {
     } else {
         format!("{hotkey} 待命")
     };
-    if history_len > 0 {
+    if history_len > 99 {
+        format!("{base} · 99+")
+    } else if history_len > 0 {
         format!("{base} · {history_len}")
     } else {
         base

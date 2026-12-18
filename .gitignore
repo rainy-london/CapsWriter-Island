@@ -2,6 +2,8 @@
 /dist/
 Cargo.lock
 
-# Local runtime configuration (keep config.example.json tracked)
+# Local runtime configuration & history (keep config.example.json tracked)
 config.json
+history.json
+history.json.tmp
 *.log

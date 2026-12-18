@@ -3,7 +3,9 @@
 use crate::audio_meter::{AudioLevelMeter, BAR_COUNT};
 use crate::config::IslandConfig;
 use crate::controller::{open_path_in_shell, CapsWriterController};
-use crate::discovery::{detect_client_settings, resolve_client_log_path};
+use crate::discovery::{
+    detect_client_settings, is_capswriter_running, resolve_client_log_path,
+};
 use crate::menu::{build_island_menu_items, show_modern_context_menu};
 use crate::monitor::{CapsWriterMonitor, MonitorEvent};
 use crate::renderer::{
@@ -95,6 +97,7 @@ pub fn post_app_event(hwnd_raw: isize, queue: &EventQueue, evt: AppEvent) {
 pub struct IslandApp {
     hwnd: HWND,
     config_path: PathBuf,
+    history_path: PathBuf,
     config: IslandConfig,
     theme: IslandTheme,
     renderer: D2DRenderer,
@@ -247,6 +250,12 @@ impl IslandApp {
             config.idle_opacity.clamp(0.25, 1.0)
         };
         let audio_meter = AudioLevelMeter::new(config.enable_audio_meter);
+        let history_path = IslandConfig::history_path_for(&config_path);
+        let initial_history = if config.persist_history {
+            load_history(&history_path, config.history_limit)
+        } else {
+            Vec::new()
+        };
 
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let cursor_arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
@@ -255,6 +264,7 @@ impl IslandApp {
         let mut app = Box::new(Self {
             hwnd,
             config_path,
+            history_path,
             config,
             theme,
             renderer,
@@ -275,7 +285,7 @@ impl IslandApp {
             result_refined: false,
             result_scroll: 0.0,
             result_max_scroll: 0.0,
-            history: Vec::new(),
+            history: initial_history,
             history_open: false,
             history_scroll: 0,
             demo_active: false,
@@ -326,6 +336,12 @@ impl IslandApp {
             SetTimer(hwnd, TIMER_ENV_CHECK, 450, None);
             (*app_ptr).refresh_environment();
             (*app_ptr).present();
+            if (*app_ptr).config.auto_launch_capswriter
+                && !is_capswriter_running()
+                && (*app_ptr).current_cw_dir().is_some()
+            {
+                (*app_ptr).trigger_restart(true, true);
+            }
             if start_demo {
                 (*app_ptr).run_demo_sequence();
             }
@@ -458,6 +474,18 @@ impl IslandApp {
 
     fn save_config(&self) {
         self.config.save(&self.config_path);
+    }
+
+    fn save_history_if_enabled(&mut self) {
+        if !self.config.persist_history {
+            return;
+        }
+        save_history(
+            &self.history_path,
+            &mut self.history,
+            self.config.history_limit,
+            self.config.history_max_mb,
+        );
     }
 
     fn current_cw_dir(&self) -> Option<PathBuf> {
@@ -760,7 +788,7 @@ impl IslandApp {
         self.ensure_animating();
     }
 
-    fn on_result_received(&mut self, text: String, latency: f32) {
+    fn on_result_received(&mut self, text: String, latency: f32, persist: bool) {
         self.audio_meter.stop();
         let clean = text.trim().to_string();
         if clean.is_empty() {
@@ -790,22 +818,26 @@ impl IslandApp {
             self.history.truncate(limit);
         }
         self.history_scroll = 0;
+        if persist {
+            self.save_history_if_enabled();
+        }
         self.tray.set_state(TrayState::Idle);
         self.ensure_animating();
     }
 
-    fn on_result_refined(&mut self, text: String) {
+    fn on_result_refined(&mut self, text: String, llm_polished: bool) {
         let clean = text.trim().to_string();
         if clean.is_empty() {
             return;
         }
         self.result_text = clean.clone();
-        self.result_refined = true;
+        self.result_refined = llm_polished;
         self.recompute_result_scroll_bounds();
         if let Some(first) = self.history.first_mut() {
             first.text = clean;
-            first.refined = true;
+            first.refined = llm_polished;
         }
+        self.save_history_if_enabled();
         self.ensure_animating();
     }
 
@@ -886,8 +918,12 @@ impl IslandApp {
                     MonitorEvent::RecordingStart { hotkey } => self.on_recording_started(hotkey),
                     MonitorEvent::RecordingCancel => self.on_recording_cancelled(),
                     MonitorEvent::TranscribingStart => self.on_transcribing_started(),
-                    MonitorEvent::Result { text, latency } => self.on_result_received(text, latency),
-                    MonitorEvent::ResultRefined { text } => self.on_result_refined(text),
+                    MonitorEvent::Result { text, latency } => {
+                        self.on_result_received(text, latency, true)
+                    }
+                    MonitorEvent::ResultRefined { text, llm_polished } => {
+                        self.on_result_refined(text, llm_polished)
+                    }
                     MonitorEvent::Warning { message } => {
                         if !self.controller.is_busy() {
                             self.on_warning(message, 2.6);
@@ -921,7 +957,7 @@ impl IslandApp {
         }
     }
 
-    fn trigger_restart(&mut self, include_server: bool) {
+    fn trigger_restart(&mut self, include_server: bool, launch_only: bool) {
         let hwnd_raw = self.hwnd.0 as isize;
         let q_done = Arc::clone(&self.queue);
         let dir = self.current_cw_dir();
@@ -929,6 +965,7 @@ impl IslandApp {
         self.controller.restart(
             dir,
             include_server,
+            launch_only,
             |label| {
                 started_label = Some(label);
             },
@@ -957,9 +994,11 @@ impl IslandApp {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        let cw_running = is_capswriter_running();
         let items = build_island_menu_items(
             self.tray.status_text(),
             self.log_connected,
+            cw_running,
             &self.config,
             is_autostart_enabled(),
             self.controller.is_busy(),
@@ -977,8 +1016,11 @@ impl IslandApp {
             CMD_OPEN_CFG_CLIENT => self.open_cw_file("config_client.py"),
             CMD_OPEN_CFG_SERVER => self.open_cw_file("config_server.py"),
             CMD_OPEN_CW_DIR => self.open_cw_file("."),
-            CMD_RESTART_ALL => self.trigger_restart(true),
-            CMD_RESTART_CLIENT => self.trigger_restart(false),
+            CMD_RESTART_ALL => {
+                let launch_only = !is_capswriter_running();
+                self.trigger_restart(true, launch_only);
+            }
+            CMD_RESTART_CLIENT => self.trigger_restart(false, false),
             CMD_DEMO => self.run_demo_sequence(),
             CMD_POS_TOP_CENTER => {
                 self.config.position_mode = "top_center".into();
@@ -1049,6 +1091,17 @@ impl IslandApp {
                 if self.config.enable_sound_cue {
                     sound::play_start_cue();
                 }
+            }
+            CMD_TOGGLE_PERSIST_HISTORY => {
+                self.config.persist_history = !self.config.persist_history;
+                self.save_config();
+                if self.config.persist_history {
+                    self.save_history_if_enabled();
+                }
+            }
+            CMD_TOGGLE_AUTO_LAUNCH_CW => {
+                self.config.auto_launch_capswriter = !self.config.auto_launch_capswriter;
+                self.save_config();
             }
             CMD_TOGGLE_AUTOSTART => {
                 let target = !is_autostart_enabled();
@@ -1203,6 +1256,9 @@ impl IslandApp {
         if self.hits.clear_btn.contains(x, y) && self.history_open {
             self.history.clear();
             self.history_scroll = 0;
+            if self.config.persist_history {
+                let _ = std::fs::remove_file(&self.history_path);
+            }
             self.present();
             return;
         }
@@ -1392,7 +1448,7 @@ unsafe extern "system" fn wnd_proc(
                             "CapsWriter-Island 已就绪，按 {} 说话即可查看实时状态与识别结果。",
                             app.hotkey_label
                         );
-                        app.on_result_received(msg, 0.14);
+                        app.on_result_received(msg, 0.14, false);
                     }
                 }
                 _ => {}
@@ -1581,6 +1637,73 @@ fn trim_working_set() {
     }
 }
 
+fn load_history(path: &Path, limit: usize) -> Vec<HistoryItem> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut items: Vec<HistoryItem> = serde_json::from_str(&content).unwrap_or_default();
+    let cap = limit.max(1);
+    if items.len() > cap {
+        items.truncate(cap);
+    }
+    items
+}
+
+fn save_history(path: &Path, items: &mut Vec<HistoryItem>, limit: usize, max_mb: f32) {
+    let cap = limit.max(1);
+    if items.len() > cap {
+        items.truncate(cap);
+    }
+    let max_bytes = (max_mb.clamp(0.1, 512.0) as f64 * 1024.0 * 1024.0) as usize;
+
+    let serialize = |slice: &[HistoryItem]| -> Option<String> {
+        if slice.len() <= 2000 {
+            serde_json::to_string_pretty(slice).ok()
+        } else {
+            serde_json::to_string(slice).ok()
+        }
+    };
+
+    let Some(mut json) = serialize(items) else {
+        return;
+    };
+
+    if json.len() > max_bytes && items.len() > 1 {
+        let mut lo = 1usize;
+        let mut hi = items.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if let Some(candidate) = serialize(&items[..mid]) {
+                if candidate.len() <= max_bytes {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            } else {
+                hi = mid - 1;
+            }
+        }
+        items.truncate(lo);
+        if let Some(trimmed) = serialize(items) {
+            json = trimmed;
+        }
+    }
+    json.push('\n');
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::write(path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::write(path, &json);
+    }
+}
+
 fn copy_to_clipboard(text: &str) {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
@@ -1690,6 +1813,42 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
             latency: 0.15,
             refined: false,
         },
+        HistoryItem {
+            text: "这一版把历史记录自动存到本地了，重开软件也不用怕丢。".into(),
+            timestamp: "14:08:32".into(),
+            latency: 0.13,
+            refined: false,
+        },
+        HistoryItem {
+            text: "外接双屏的时候悬浮窗会跟着当前活动窗口自动切换显示器。".into(),
+            timestamp: "13:54:09".into(),
+            latency: 0.16,
+            refined: false,
+        },
+        HistoryItem {
+            text: "全屏看视频或演示文稿的时候，待机胶囊会自动临时藏起来。".into(),
+            timestamp: "13:41:27".into(),
+            latency: 0.11,
+            refined: false,
+        },
+        HistoryItem {
+            text: "如果一口气说了两三百字，鼠标移到气泡上滚轮就能看全文。".into(),
+            timestamp: "13:26:50".into(),
+            latency: 0.18,
+            refined: false,
+        },
+        HistoryItem {
+            text: "提醒一下，明天上午十点前需要把周报和进度表整理完。".into(),
+            timestamp: "11:48:15".into(),
+            latency: 0.14,
+            refined: false,
+        },
+        HistoryItem {
+            text: "给桌面的快捷方式加上 --toggle 参数，双击就能一键开关。".into(),
+            timestamp: "10:12:04".into(),
+            latency: 0.12,
+            refined: false,
+        },
     ];
 
     // 1. Recording pill
@@ -1730,7 +1889,31 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         copied_history_idx: None,
     };
     renderer.render_to_surface(&snap_rec);
-    renderer.save_preview_bmp(&out_dir.join("rust_01_recording.bmp"), 226, 232, 240, 82.0);
+    renderer.save_preview_bmp(&out_dir.join("rust_01_recording.bmp"), 248, 250, 252, 82.0);
+
+    // 0a. Idle pill
+    let idle_label = format_idle_label("Caps", history.len());
+    let idle_w = (renderer.measure_pill_text(&idle_label) + 34.0).clamp(86.0, 176.0);
+    let snap_idle = RenderSnapshot {
+        state: IslandState::Idle,
+        cur_pill_w: idle_w,
+        cur_pill_h: 28.0,
+        ..snap_rec
+    };
+    renderer.render_to_surface(&snap_idle);
+    renderer.save_preview_bmp(&out_dir.join("rust_00_idle.bmp"), 248, 250, 252, 70.0);
+
+    // 0b. Transcribing pill
+    let snap_trans = RenderSnapshot {
+        state: IslandState::Transcribing,
+        cur_pill_w: 132.0,
+        cur_pill_h: 36.0,
+        spin_angle: 220.0,
+        dots_phase: 1,
+        ..snap_rec
+    };
+    renderer.render_to_surface(&snap_trans);
+    renderer.save_preview_bmp(&out_dir.join("rust_00_transcribing.bmp"), 248, 250, 252, 76.0);
 
     // 2. Result Dark
     let res_text = "下午三点开同步会，记得把最新的接口文档发到群里，顺便确认一下上线时间。";
@@ -1753,9 +1936,9 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         ..snap_rec
     };
     renderer.render_to_surface(&snap_res);
-    renderer.save_preview_bmp(&out_dir.join("rust_02_result_dark.bmp"), 226, 232, 240, 195.0);
+    renderer.save_preview_bmp(&out_dir.join("rust_02_result_dark.bmp"), 248, 250, 252, 195.0);
 
-    // 3. History Drawer Dark
+    // 3. History Drawer Dark (9 items -> 7 visible + vertical scrollbar)
     let snap_hist = RenderSnapshot {
         state: IslandState::Idle,
         history_open: true,
@@ -1763,13 +1946,13 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         cur_pill_h: 34.0,
         cur_card_prog: 1.0,
         cur_card_w: 396.0,
-        cur_card_h: 44.0 + 3.0 * 40.0,
+        cur_card_h: (44.0 + MAX_VISIBLE_HISTORY as f32 * 40.0).min(344.0),
         copied_active: true,
         copied_history_idx: Some(1),
         ..snap_rec
     };
     renderer.render_to_surface(&snap_hist);
-    renderer.save_preview_bmp(&out_dir.join("rust_03_history_dark.bmp"), 226, 232, 240, 245.0);
+    renderer.save_preview_bmp(&out_dir.join("rust_03_history_dark.bmp"), 248, 250, 252, 404.0);
 
     // 4. Light theme Result on dark backdrop
     let snap_light = RenderSnapshot {
@@ -1777,10 +1960,10 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         ..snap_res
     };
     renderer.render_to_surface(&snap_light);
-    renderer.save_preview_bmp(&out_dir.join("rust_04_result_light.bmp"), 26, 31, 42, 195.0);
+    renderer.save_preview_bmp(&out_dir.join("rust_04_result_light.bmp"), 19, 24, 35, 195.0);
 
     // 5. Long scrollable text result card (Dark)
-    let long_text = "这是一段用于测试长文本滚动显示的示例语音内容。在实际使用语音输入写方案、整理会议纪要或者给 AI 提复杂需求时，经常会一口气说上两三百个字。以前结果卡片最多只能展示五六行，后面的字会被省略号截断，现在只要把鼠标移到卡片上滚动滚轮，就可以直接通读全文，同时自动暂停倒计时，右侧也会出现细长的滚动条提示当前阅读进度，确认无误后再点复制或者直接继续下一句。顺便再补充几句测试超长段落的滚轮平滑裁剪效果，保证上下边界整齐利落，不会出现文字溢出卡片或遮挡底部操作栏的情况。";
+    let long_text = "这是一段用于展示长文本滚动效果的语音识别示例。平时写方案、记会议纪要或者口述一段较长的说明时，单次输出很容易超过两三百字。以前结果卡片最多只能展示五六行，后面的文字会被截断；现在把鼠标移到结果气泡上会自动暂停倒计时，直接滚动滚轮就能通读全文，右侧也会出现细长的进度条提示当前阅读位置。确认内容没有错字后，点一下右下角的复制按钮即可直接粘贴使用，长段文本也会同步保存在本地识别历史中，重开软件也能随时翻出来复用。";
     let lcw = 420.0f32;
     let full_h = renderer.measure_body_wrapped_height(long_text, lcw - 46.0);
     let max_scroll = (full_h - (RESULT_BODY_MAX_H + 6.0) + 6.0).max(0.0);
@@ -1799,7 +1982,58 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         ..snap_rec
     };
     renderer.render_to_surface(&snap_long);
-    renderer.save_preview_bmp(&out_dir.join("rust_05_long_scroll.bmp"), 226, 232, 240, 290.0);
+    renderer.save_preview_bmp(&out_dir.join("rust_05_long_scroll.bmp"), 248, 250, 252, 276.0);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_persistence_respects_count_and_size_caps() {
+        let dir = std::env::temp_dir().join(format!(
+            "cw_island_hist_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("history.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Basic round-trip & count limit
+        let mut items: Vec<HistoryItem> = (0..12)
+            .map(|i| HistoryItem {
+                text: format!("条目 {i}：测试本地识别历史持久化"),
+                timestamp: format!("10:00:{i:02}"),
+                latency: 0.15,
+                refined: i == 0,
+            })
+            .collect();
+        save_history(&path, &mut items, 10, 5.0);
+        assert_eq!(items.len(), 10);
+
+        let loaded = load_history(&path, 10);
+        assert_eq!(loaded.len(), 10);
+        assert_eq!(loaded[0].text, "条目 0：测试本地识别历史持久化");
+        assert!(loaded[0].refined);
+        assert!(!loaded[1].refined);
+
+        // 2. Hard byte-size cap (0.1 MB = 104,857 bytes) trims oldest items cleanly
+        let big_payload = "测".repeat(8_000); // ~24 KB UTF-8 per entry
+        let mut big_items: Vec<HistoryItem> = (0..20)
+            .map(|i| HistoryItem {
+                text: format!("{i}:{big_payload}"),
+                timestamp: "12:00:00".into(),
+                latency: 0.2,
+                refined: false,
+            })
+            .collect();
+        save_history(&path, &mut big_items, 500, 0.1);
+        let file_size = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(file_size <= 105_000, "file_size={file_size}");
+        assert!(big_items.len() >= 1 && big_items.len() < 10);
+        assert!(big_items[0].text.starts_with("0:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

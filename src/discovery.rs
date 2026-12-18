@@ -76,6 +76,10 @@ fn find_process_exe_paths(targets: &[&str]) -> Vec<PathBuf> {
     results
 }
 
+pub fn is_capswriter_running() -> bool {
+    !find_process_exe_paths(&["start_client.exe", "start_server.exe"]).is_empty()
+}
+
 pub fn is_capswriter_dir(path: &Path) -> bool {
     if !path.is_dir() {
         return false;

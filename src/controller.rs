@@ -79,6 +79,7 @@ impl CapsWriterController {
         &self,
         cw_dir: Option<PathBuf>,
         mut include_server: bool,
+        launch_only: bool,
         on_start: FStart,
         on_done: FDone,
     ) where
@@ -111,7 +112,9 @@ impl CapsWriterController {
             return;
         }
 
-        let label = if include_server {
+        let label = if launch_only {
+            "正在启动 CapsWriter...".to_string()
+        } else if include_server {
             "正在重启 CapsWriter...".to_string()
         } else {
             "正在重启客户端...".to_string()
@@ -122,11 +125,13 @@ impl CapsWriterController {
         thread::Builder::new()
             .name("cw-restarter".into())
             .spawn(move || {
-                kill_process_tree("start_client.exe");
-                if include_server {
-                    kill_process_tree("start_server.exe");
+                if !launch_only {
+                    kill_process_tree("start_client.exe");
+                    if include_server {
+                        kill_process_tree("start_server.exe");
+                    }
+                    thread::sleep(Duration::from_millis(950));
                 }
-                thread::sleep(Duration::from_millis(950));
 
                 if include_server {
                     if !launch_detached_exe(&server_exe, &dir) {
@@ -144,7 +149,9 @@ impl CapsWriterController {
                 }
 
                 busy.store(false, Ordering::SeqCst);
-                let msg = if include_server {
+                let msg = if launch_only {
+                    "CapsWriter 已启动".to_string()
+                } else if include_server {
                     "CapsWriter 已重启".to_string()
                 } else {
                     "客户端已重启".to_string()

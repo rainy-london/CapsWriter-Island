@@ -16,7 +16,7 @@ pub enum MonitorEvent {
     RecordingCancel,
     TranscribingStart,
     Result { text: String, latency: f32 },
-    ResultRefined { text: String },
+    ResultRefined { text: String, llm_polished: bool },
     Warning { message: String },
     ServerConnected,
     StatusChanged { connected: bool, label: String },
@@ -27,6 +27,7 @@ pub struct LogLineParser {
     in_recording: bool,
     last_result_ts: Option<Instant>,
     last_raw_text: String,
+    llm_active_for_last: bool,
 }
 
 impl LogLineParser {
@@ -96,6 +97,7 @@ impl LogLineParser {
                 let latency = lat_str.parse::<f32>().unwrap_or(0.0);
                 self.last_result_ts = Some(Instant::now());
                 self.last_raw_text = asr_text.clone();
+                self.llm_active_for_last = false;
                 return Some(MonitorEvent::Result {
                     text: asr_text,
                     latency,
@@ -103,11 +105,17 @@ impl LogLineParser {
             }
         }
 
+        // 4b. Detect genuine LLM role processing (as opposed to simple strip_punc / hotword replacement)
+        if text.contains("开始 LLM 核心处理") {
+            self.llm_active_for_last = true;
+            return None;
+        }
+
         // 5. Post-processed final typed output: `output_text: keyboard.write '<final>'`
         if let Some(idx) = text.find("output_text: keyboard.write '") {
             if self
                 .last_result_ts
-                .map(|t| t.elapsed() < Duration::from_millis(2500))
+                .map(|t| t.elapsed() < Duration::from_millis(8000))
                 .unwrap_or(false)
             {
                 let after = &text[idx + "output_text: keyboard.write '".len()..];
@@ -115,8 +123,10 @@ impl LogLineParser {
                     let clean = final_text.trim();
                     if !clean.is_empty() && clean != self.last_raw_text {
                         self.last_raw_text = clean.to_string();
+                        let llm_polished = self.llm_active_for_last;
                         return Some(MonitorEvent::ResultRefined {
                             text: clean.to_string(),
+                            llm_polished,
                         });
                     }
                 }
@@ -361,7 +371,10 @@ impl CapsWriterMonitor {
                                 .map(|t| t.elapsed() < Duration::from_millis(2500))
                                 .unwrap_or(false);
                             if recent_log {
-                                emit(MonitorEvent::ResultRefined { text });
+                                emit(MonitorEvent::ResultRefined {
+                                    text,
+                                    llm_polished: false,
+                                });
                             } else {
                                 emit(MonitorEvent::Result { text, latency: 0.0 });
                             }
@@ -461,12 +474,38 @@ mod tests {
                 latency: 0.14
             })
         );
+        // Simple punctuation stripping should NOT claim LLM polishing
         assert_eq!(
             parser.parse_line(
                 "20:44:31.321 DEBUG [llm_output_typing.py:123] output_text: keyboard.write '测试 Rust 灵动岛'"
             ),
             Some(MonitorEvent::ResultRefined {
-                text: "测试 Rust 灵动岛".into()
+                text: "测试 Rust 灵动岛".into(),
+                llm_polished: false,
+            })
+        );
+
+        // Genuine LLM role processing SHOULD mark llm_polished = true
+        assert_eq!(
+            parser.parse_line(
+                "20:44:40.000 INFO  [result_processor.py:193] 收到最终识别结果: 呃帮我润色一下, 时延: 0.12s"
+            ),
+            Some(MonitorEvent::Result {
+                text: "呃帮我润色一下".into(),
+                latency: 0.12
+            })
+        );
+        assert_eq!(
+            parser.parse_line("20:44:40.050 DEBUG [llm_handler.py:165] 开始 LLM 核心处理 [角色: 默认] [内容长度: 7]"),
+            None
+        );
+        assert_eq!(
+            parser.parse_line(
+                "20:44:40.600 DEBUG [llm_output_typing.py:123] output_text: keyboard.write '请帮我润色一下。'"
+            ),
+            Some(MonitorEvent::ResultRefined {
+                text: "请帮我润色一下。".into(),
+                llm_polished: true,
             })
         );
     }

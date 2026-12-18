@@ -19,9 +19,12 @@ pub struct IslandConfig {
     pub follow_active_monitor: bool,
     pub idle_opacity: f32,
     pub result_duration_sec: f32,
+    pub persist_history: bool,
     pub history_limit: usize,
+    pub history_max_mb: f32,
     pub enable_audio_meter: bool,
     pub enable_sound_cue: bool,
+    pub auto_launch_capswriter: bool,
     pub enable_udp_listener: bool,
     pub udp_listen_port: u16,
     pub enable_udp_control: bool,
@@ -45,9 +48,12 @@ impl Default for IslandConfig {
             follow_active_monitor: true,
             idle_opacity: 0.78,
             result_duration_sec: 5.0,
-            history_limit: 20,
+            persist_history: true,
+            history_limit: 500,
+            history_max_mb: 5.0,
             enable_audio_meter: true,
             enable_sound_cue: false,
+            auto_launch_capswriter: false,
             enable_udp_listener: false,
             udp_listen_port: 6017,
             enable_udp_control: false,
@@ -68,6 +74,13 @@ impl IslandConfig {
 
     pub fn default_config_path() -> PathBuf {
         Self::app_dir().join("config.json")
+    }
+
+    pub fn history_path_for(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .map(|p| p.join("history.json"))
+            .unwrap_or_else(|| Self::app_dir().join("history.json"))
     }
 
     pub fn load(path: &Path) -> Self {

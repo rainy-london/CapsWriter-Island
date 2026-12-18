@@ -37,16 +37,23 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, HCURSOR,
-    HTCLIENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA,
+    HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SW_SHOW, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
+const VK_LEFT: usize = 0x25;
+const VK_UP: usize = 0x26;
+const VK_RIGHT: usize = 0x27;
+const VK_DOWN: usize = 0x28;
+const TIMER_SUBMENU_GRACE: usize = 1;
+const SUBMENU_GRACE_MS: u32 = 200;
 
 const SHADOW_PAD: f32 = 12.0;
 const MENU_RADIUS: f32 = 12.0;
@@ -77,12 +84,13 @@ pub enum MenuItemKind {
 pub fn build_island_menu_items(
     status_text: &str,
     log_connected: bool,
+    cw_running: bool,
     config: &IslandConfig,
     autostart_enabled: bool,
     restart_busy: bool,
 ) -> Vec<MenuItemKind> {
     let restart_en = !restart_busy;
-    vec![
+    let mut items = vec![
         MenuItemKind::Header {
             text: status_text.to_string(),
             connected: log_connected,
@@ -152,20 +160,34 @@ pub fn build_island_menu_items(
             ],
         },
         MenuItemKind::Separator,
-        MenuItemKind::Action {
+    ];
+
+    if cw_running {
+        items.push(MenuItemKind::Action {
             id: CMD_RESTART_CLIENT,
             label: "仅重启 CapsWriter 客户端（快速）".into(),
             checked: false,
             enabled: restart_en,
             danger: false,
-        },
-        MenuItemKind::Action {
+        });
+        items.push(MenuItemKind::Action {
             id: CMD_RESTART_ALL,
             label: "重启 CapsWriter 全部服务".into(),
             checked: false,
             enabled: restart_en,
             danger: false,
-        },
+        });
+    } else {
+        items.push(MenuItemKind::Action {
+            id: CMD_RESTART_ALL,
+            label: "启动 CapsWriter-Offline".into(),
+            checked: false,
+            enabled: restart_en,
+            danger: false,
+        });
+    }
+
+    items.extend([
         MenuItemKind::Separator,
         MenuItemKind::Action {
             id: CMD_DEMO,
@@ -245,48 +267,68 @@ pub fn build_island_menu_items(
                 },
             ],
         },
-        MenuItemKind::Separator,
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_HIDE_IDLE,
-            label: "待机时自动隐藏".into(),
-            checked: config.hide_when_idle,
-            enabled: true,
-            danger: false,
-        },
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_FULLSCREEN_HIDE,
-            label: "全屏时自动避让".into(),
-            checked: config.auto_hide_fullscreen,
-            enabled: true,
-            danger: false,
-        },
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_FOLLOW_MONITOR,
-            label: "跟随活动屏幕（多屏）".into(),
-            checked: config.follow_active_monitor,
-            enabled: true,
-            danger: false,
-        },
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_AUDIO_METER,
-            label: "实时麦克风声波".into(),
-            checked: config.enable_audio_meter,
-            enabled: true,
-            danger: false,
-        },
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_SOUND_CUE,
-            label: "录音提示音".into(),
-            checked: config.enable_sound_cue,
-            enabled: true,
-            danger: false,
-        },
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_AUTOSTART,
-            label: "开机自动启动".into(),
-            checked: autostart_enabled,
-            enabled: true,
-            danger: false,
+        MenuItemKind::Submenu {
+            label: "偏好设置".into(),
+            children: vec![
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_HIDE_IDLE,
+                    label: "待机时自动隐藏".into(),
+                    checked: config.hide_when_idle,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_FULLSCREEN_HIDE,
+                    label: "全屏时自动避让".into(),
+                    checked: config.auto_hide_fullscreen,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_FOLLOW_MONITOR,
+                    label: "跟随活动屏幕（多屏）".into(),
+                    checked: config.follow_active_monitor,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Separator,
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_AUDIO_METER,
+                    label: "实时麦克风声波".into(),
+                    checked: config.enable_audio_meter,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_SOUND_CUE,
+                    label: "录音提示音".into(),
+                    checked: config.enable_sound_cue,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_PERSIST_HISTORY,
+                    label: "保存识别历史到本地".into(),
+                    checked: config.persist_history,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Separator,
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_AUTO_LAUNCH_CW,
+                    label: "随本工具自动启动 CapsWriter".into(),
+                    checked: config.auto_launch_capswriter,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_TOGGLE_AUTOSTART,
+                    label: "开机自动启动".into(),
+                    checked: autostart_enabled,
+                    enabled: true,
+                    danger: false,
+                },
+            ],
         },
         MenuItemKind::Separator,
         MenuItemKind::Action {
@@ -303,7 +345,9 @@ pub fn build_island_menu_items(
             enabled: true,
             danger: true,
         },
-    ]
+    ]);
+
+    items
 }
 
 struct MenuGfx {
@@ -912,6 +956,9 @@ struct PopupSession {
     main_tracking_leave: bool,
 
     submenu: Option<ActiveSubmenu>,
+    sub_focused: bool,
+    pending_main_hover: Option<usize>,
+    grace_timer_active: bool,
     selected_cmd: u32,
     done: bool,
 
@@ -919,7 +966,80 @@ struct PopupSession {
     cursor_hand: HCURSOR,
 }
 
+fn is_selectable(item: &MenuItemKind) -> bool {
+    matches!(
+        item,
+        MenuItemKind::Action { enabled: true, .. } | MenuItemKind::Submenu { .. }
+    )
+}
+
+fn step_selectable(items: &[MenuItemKind], current: Option<usize>, dir: isize) -> Option<usize> {
+    let selectable: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_selectable(item))
+        .map(|(i, _)| i)
+        .collect();
+    if selectable.is_empty() {
+        return None;
+    }
+    match current.and_then(|cur| selectable.iter().position(|&i| i == cur)) {
+        Some(pos) => {
+            let len = selectable.len() as isize;
+            let next = (pos as isize + dir).rem_euclid(len) as usize;
+            Some(selectable[next])
+        }
+        None => {
+            if dir >= 0 {
+                selectable.first().copied()
+            } else {
+                selectable.last().copied()
+            }
+        }
+    }
+}
+
 impl PopupSession {
+    fn cancel_grace_timer(&mut self) {
+        if self.grace_timer_active {
+            self.grace_timer_active = false;
+            self.pending_main_hover = None;
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, TIMER_SUBMENU_GRACE);
+            }
+        }
+    }
+
+    fn schedule_grace_timer(&mut self, target: Option<usize>) {
+        self.pending_main_hover = target;
+        self.grace_timer_active = true;
+        unsafe {
+            SetTimer(self.main_hwnd, TIMER_SUBMENU_GRACE, SUBMENU_GRACE_MS, None);
+        }
+    }
+
+    fn on_grace_timer(&mut self) {
+        let target = self.pending_main_hover;
+        self.cancel_grace_timer();
+        self.apply_main_hover_transition(target);
+    }
+
+    fn apply_main_hover_transition(&mut self, hit: Option<usize>) {
+        self.main_hovered = hit;
+        self.sub_focused = false;
+        match hit.and_then(|i| self.items.get(i)) {
+            Some(MenuItemKind::Submenu { .. }) => {
+                if let Some(i) = hit {
+                    self.open_submenu(i);
+                }
+            }
+            Some(MenuItemKind::Action { .. }) => {
+                self.close_submenu();
+            }
+            _ => {}
+        }
+        self.render_main();
+    }
     fn render_main(&self) {
         let active_sub = self.submenu.as_ref().map(|s| s.parent_idx);
         self.main_surface.draw_panel(
@@ -952,6 +1072,7 @@ impl PopupSession {
     }
 
     fn close_submenu(&mut self) {
+        self.sub_focused = false;
         if let Some(sub) = self.submenu.take() {
             unsafe {
                 SetWindowLongPtrW(sub.hwnd, GWLP_USERDATA, 0);
@@ -1077,29 +1198,49 @@ impl PopupSession {
             }
             let hit = Self::hit_test(&self.items, &self.row_ys, self.panel_w, x, y);
             if hit != self.main_hovered {
-                self.main_hovered = hit;
-                match hit.and_then(|i| self.items.get(i)) {
-                    Some(MenuItemKind::Submenu { .. }) => {
-                        if let Some(i) = hit {
-                            self.open_submenu(i);
-                        }
+                if let Some(active_parent) = self.submenu.as_ref().map(|s| s.parent_idx) {
+                    if hit == Some(active_parent) {
+                        self.cancel_grace_timer();
+                        self.main_hovered = hit;
+                        self.sub_focused = false;
+                        self.render_main();
+                    } else if hit.is_some() {
+                        // Keep open submenu alive during diagonal cursor transit for 200ms
+                        self.main_hovered = hit;
+                        self.sub_focused = false;
+                        self.schedule_grace_timer(hit);
+                        self.render_main();
+                    } else {
+                        self.main_hovered = None;
+                        self.render_main();
                     }
-                    Some(MenuItemKind::Action { .. }) => {
-                        self.close_submenu();
-                    }
-                    _ => {}
+                } else {
+                    self.apply_main_hover_transition(hit);
                 }
-                self.render_main();
             }
         } else if let Some(ref mut sub) = self.submenu {
             if hwnd == sub.hwnd {
+                let parent_idx = sub.parent_idx;
                 if !sub.tracking_leave {
                     sub.tracking_leave = true;
                     track_leave(hwnd);
                 }
                 let hit = Self::hit_test(&sub.items, &sub.row_ys, sub.panel_w, x, y);
-                if hit != sub.hovered {
+                let sub_changed = hit != sub.hovered;
+                if sub_changed {
                     sub.hovered = hit;
+                }
+                let need_main_refresh =
+                    self.grace_timer_active || self.main_hovered != Some(parent_idx);
+                self.cancel_grace_timer();
+                self.sub_focused = true;
+                if self.main_hovered != Some(parent_idx) {
+                    self.main_hovered = Some(parent_idx);
+                }
+                if need_main_refresh {
+                    self.render_main();
+                }
+                if sub_changed {
                     self.render_sub();
                 }
             }
@@ -1125,6 +1266,7 @@ impl PopupSession {
     }
 
     fn on_click(&mut self, hwnd: HWND, lparam: LPARAM) {
+        self.cancel_grace_timer();
         let px = (lparam.0 & 0xFFFF) as i16 as f32;
         let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
         let scale = self.dpi / 96.0;
@@ -1162,6 +1304,94 @@ impl PopupSession {
                     self.done = true;
                 }
             }
+        }
+    }
+
+    fn on_keydown(&mut self, vk: usize) {
+        self.cancel_grace_timer();
+        match vk {
+            VK_ESCAPE => {
+                if self.submenu.is_some() {
+                    let parent = self.submenu.as_ref().map(|s| s.parent_idx);
+                    self.close_submenu();
+                    if parent.is_some() {
+                        self.main_hovered = parent;
+                    }
+                    self.render_main();
+                } else {
+                    self.done = true;
+                }
+            }
+            VK_UP | VK_DOWN => {
+                let dir = if vk == VK_UP { -1 } else { 1 };
+                if self.sub_focused && self.submenu.is_some() {
+                    if let Some(ref mut sub) = self.submenu {
+                        sub.hovered = step_selectable(&sub.items, sub.hovered, dir);
+                    }
+                    self.render_sub();
+                } else {
+                    if self.submenu.is_some() {
+                        self.close_submenu();
+                    }
+                    self.main_hovered = step_selectable(&self.items, self.main_hovered, dir);
+                    self.render_main();
+                }
+            }
+            VK_RIGHT => {
+                if !self.sub_focused {
+                    if let Some(idx) = self.main_hovered {
+                        if matches!(self.items.get(idx), Some(MenuItemKind::Submenu { .. })) {
+                            self.open_submenu(idx);
+                            if let Some(ref mut sub) = self.submenu {
+                                sub.hovered = step_selectable(&sub.items, None, 1);
+                            }
+                            self.sub_focused = true;
+                            self.render_sub();
+                        }
+                    }
+                }
+            }
+            VK_LEFT => {
+                if let Some(parent) = self.submenu.as_ref().map(|s| s.parent_idx) {
+                    self.close_submenu();
+                    self.main_hovered = Some(parent);
+                    self.render_main();
+                }
+            }
+            VK_RETURN => {
+                if self.sub_focused {
+                    if let Some(ref sub) = self.submenu {
+                        if let Some(idx) = sub.hovered {
+                            if let Some(MenuItemKind::Action {
+                                id, enabled: true, ..
+                            }) = sub.items.get(idx)
+                            {
+                                self.selected_cmd = *id;
+                                self.done = true;
+                            }
+                        }
+                    }
+                } else if let Some(idx) = self.main_hovered {
+                    match self.items.get(idx) {
+                        Some(MenuItemKind::Action {
+                            id, enabled: true, ..
+                        }) => {
+                            self.selected_cmd = *id;
+                            self.done = true;
+                        }
+                        Some(MenuItemKind::Submenu { .. }) => {
+                            self.open_submenu(idx);
+                            if let Some(ref mut sub) = self.submenu {
+                                sub.hovered = step_selectable(&sub.items, None, 1);
+                            }
+                            self.sub_focused = true;
+                            self.render_sub();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1262,6 +1492,9 @@ pub fn show_modern_context_menu(
         main_hovered: None,
         main_tracking_leave: false,
         submenu: None,
+        sub_focused: false,
+        pending_main_hover: None,
+        grace_timer_active: false,
         selected_cmd: 0,
         done: false,
         cursor_arrow: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
@@ -1283,6 +1516,7 @@ pub fn show_modern_context_menu(
         }
 
         let result = (*sess_ptr).selected_cmd;
+        (*sess_ptr).cancel_grace_timer();
         (*sess_ptr).close_submenu();
         SetWindowLongPtrW(main_hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(main_hwnd);
@@ -1335,10 +1569,14 @@ unsafe extern "system" fn menu_wnd_proc(
             sess.on_click(hwnd, lparam);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            if wparam.0 == VK_ESCAPE {
-                sess.done = true;
+        WM_TIMER => {
+            if hwnd == sess.main_hwnd && wparam.0 == TIMER_SUBMENU_GRACE {
+                sess.on_grace_timer();
             }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            sess.on_keydown(wparam.0);
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -1415,14 +1653,25 @@ unsafe fn make_fmt(
     Ok(fmt)
 }
 
-/// Offline Direct2D visual QC render for the modern menu (Dark & Light).
+/// Offline Direct2D visual QC render for the modern menu (Dark, Submenu & Light).
 pub fn render_menu_qc_snapshots(out_dir: &Path) -> Result<()> {
     let gfx = MenuGfx::new()?;
     let cfg = IslandConfig::default();
-    let items = build_island_menu_items("已连接日志：CapsWriter-Offline", true, &cfg, true, false);
+    let items = build_island_menu_items(
+        "已连接日志：CapsWriter-Offline",
+        true,
+        true,
+        &cfg,
+        true,
+        false,
+    );
     let (pw, ph, rows) = gfx.measure_panel(&items);
     let surf = MenuSurface::new(&gfx, pw + SHADOW_PAD * 2.0, ph + SHADOW_PAD * 2.0, 144.0)?;
 
+    // Highlight "偏好设置" submenu row
+    let prefs_idx = items
+        .iter()
+        .position(|it| matches!(it, MenuItemKind::Submenu { label, .. } if label == "偏好设置"));
     surf.draw_panel(
         &gfx,
         crate::theme::DARK_THEME,
@@ -1430,10 +1679,30 @@ pub fn render_menu_qc_snapshots(out_dir: &Path) -> Result<()> {
         &rows,
         pw,
         ph,
-        Some(4),
-        Some(5),
+        prefs_idx,
+        prefs_idx,
     );
-    surf.save_bmp(&out_dir.join("rust_menu_dark.bmp"), (226, 232, 240));
+    surf.save_bmp(&out_dir.join("rust_menu_dark.bmp"), (248, 250, 252));
+
+    // Also render the "偏好设置" submenu panel in Dark theme for showcase compositing
+    if let Some(MenuItemKind::Submenu { children, .. }) =
+        prefs_idx.and_then(|i| items.get(i))
+    {
+        let (sw, sh, srows) = gfx.measure_panel(children);
+        let sub_surf =
+            MenuSurface::new(&gfx, sw + SHADOW_PAD * 2.0, sh + SHADOW_PAD * 2.0, 144.0)?;
+        sub_surf.draw_panel(
+            &gfx,
+            crate::theme::DARK_THEME,
+            children,
+            &srows,
+            sw,
+            sh,
+            Some(1),
+            None,
+        );
+        sub_surf.save_bmp(&out_dir.join("rust_menu_sub_dark.bmp"), (248, 250, 252));
+    }
 
     surf.draw_panel(
         &gfx,
@@ -1442,9 +1711,9 @@ pub fn render_menu_qc_snapshots(out_dir: &Path) -> Result<()> {
         &rows,
         pw,
         ph,
-        Some(7),
+        Some(4),
         None,
     );
-    surf.save_bmp(&out_dir.join("rust_menu_light.bmp"), (26, 31, 42));
+    surf.save_bmp(&out_dir.join("rust_menu_light.bmp"), (19, 24, 35));
     Ok(())
 }
