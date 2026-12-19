@@ -1078,4 +1078,231 @@ mod tests {
             res.text
         );
     }
+
+    #[test]
+    #[ignore = "full matrix: download, cancel, hot-switch, transcribe, and active-delete all 5 catalog models"]
+    fn live_all_five_models_full_lifecycle_e2e() {
+        let root = PathBuf::from(
+            std::env::var("CW_TEST_MATRIX_ROOT").expect("set CW_TEST_MATRIX_ROOT"),
+        );
+        let runtime_dir = PathBuf::from(
+            std::env::var("CW_TEST_RUNTIME_DIR").expect("set CW_TEST_RUNTIME_DIR"),
+        );
+        let wav_path = PathBuf::from(
+            std::env::var("CW_TEST_WAV").expect("set CW_TEST_WAV"),
+        );
+        let mirror = std::env::var("CW_TEST_MIRROR").unwrap_or_else(|_| "mirror".into());
+
+        let _ = fs::remove_dir_all(&root);
+        let models_dir = root.join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+
+        // Load 16kHz mono PCM16 WAV
+        let wav_bytes = fs::read(&wav_path).unwrap();
+        let mut pos = 12usize;
+        let mut samples = Vec::new();
+        while pos + 8 <= wav_bytes.len() {
+            let id = &wav_bytes[pos..pos + 4];
+            let sz = u32::from_le_bytes(wav_bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if id == b"data" {
+                for chunk in wav_bytes[pos + 8..(pos + 8 + sz).min(wav_bytes.len())].chunks_exact(2)
+                {
+                    let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+                    samples.push(v as f32 / 32768.0);
+                }
+                break;
+            }
+            pos += 8 + sz;
+        }
+        assert!(samples.len() > 16000);
+
+        // 0. Test mid-stream download cancellation & cleanup
+        {
+            let (tx, rx) = mpsc::channel();
+            let cancel = spawn_model_download(
+                models_dir.clone(),
+                "sensevoice-small".into(),
+                mirror.clone(),
+                move |ev| {
+                    let _ = tx.send(ev);
+                },
+            );
+            let mut cancelled_cleanly = false;
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    ModelEvent::DownloadProgress { .. } => {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    ModelEvent::DownloadFinished { ok, message, .. } => {
+                        eprintln!("[CANCEL-TEST] ok={ok} msg={message}");
+                        cancelled_cleanly = !ok && message.contains("取消");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(cancelled_cleanly, "download cancel did not abort cleanly");
+            assert!(!is_model_installed(
+                &models_dir,
+                find_spec("sensevoice-small").unwrap()
+            ));
+        }
+
+        // 1. Start single-owner production AsrWorker
+        let (w_tx, w_rx) = mpsc::channel::<ModelEvent>();
+        let mut worker = AsrWorker::start(move |ev| {
+            let _ = w_tx.send(ev);
+        });
+
+        // Test all 5 catalog entries in order (tests multi-archive Paraformer, pure ONNX SenseVoice,
+        // GGUF Fun-ASR-Nano, Qwen3-Q4_K, and Qwen3-Q5_K + real VRAM hot-switch + Windows active file unlock/delete)
+        let order = [
+            "paraformer",
+            "sensevoice-small",
+            "fun-asr-nano",
+            "qwen3-asr-1.7b-q4",
+            "qwen3-asr-1.7b-q5",
+        ];
+
+        let mut prev_id: Option<&str> = None;
+
+        for &id in &order {
+            let spec = find_spec(id).unwrap();
+            eprintln!("\n========== [{id}] {} ==========", spec.name);
+
+            // Download via WinHTTP
+            let t_dl = Instant::now();
+            let (d_tx, d_rx) = mpsc::channel();
+            let _cancel = spawn_model_download(
+                models_dir.clone(),
+                id.to_string(),
+                mirror.clone(),
+                move |ev| {
+                    let _ = d_tx.send(ev);
+                },
+            );
+            let mut dl_ok = false;
+            let mut dl_msg = String::new();
+            let mut last_bucket = -1i32;
+            while let Ok(ev) = d_rx.recv() {
+                match ev {
+                    ModelEvent::DownloadProgress {
+                        progress, label, ..
+                    } => {
+                        let b = (progress * 4.0) as i32; // report ~25/50/75% + extract
+                        if b > last_bucket || label.contains("解压") {
+                            eprintln!("  [DL] {label}");
+                            last_bucket = b;
+                        }
+                    }
+                    ModelEvent::DownloadFinished { ok, message, .. } => {
+                        dl_ok = ok;
+                        dl_msg = message;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(dl_ok, "[{id}] download failed: {dl_msg}");
+            assert!(is_model_installed(&models_dir, spec), "[{id}] not installed after extract");
+            let sz = format_bytes(dir_size_bytes(&model_dir_for(&models_dir, id)));
+            eprintln!(
+                "  [DL] Done in {:.1}s | Disk: {sz}",
+                t_dl.elapsed().as_secs_f32()
+            );
+
+            // Hot-switch load via AsrWorker
+            let t_load = Instant::now();
+            worker.load_model(
+                id.to_string(),
+                model_dir_for(&models_dir, id),
+                runtime_dir.clone(),
+                true,
+            );
+            loop {
+                match w_rx.recv().unwrap() {
+                    ModelEvent::Loading { .. } => {}
+                    ModelEvent::Loaded { name, .. } => {
+                        eprintln!(
+                            "  [LOAD] {name} ready in {:.2}s",
+                            t_load.elapsed().as_secs_f32()
+                        );
+                        break;
+                    }
+                    ModelEvent::LoadFailed { error, .. } => {
+                        panic!("[{id}] load failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+
+            // Delete previous (now inactive) model while current is loaded
+            if let Some(old_id) = prev_id {
+                worker.delete_model(old_id.to_string(), models_dir.clone());
+                loop {
+                    match w_rx.recv().unwrap() {
+                        ModelEvent::Deleted { ok, message, .. } => {
+                            eprintln!("  [DEL-PREV] ok={ok} {message}");
+                            assert!(ok, "delete prev {old_id} failed: {message}");
+                            assert!(!is_model_installed(&models_dir, find_spec(old_id).unwrap()));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Transcribe real speech audio via AsrWorker
+            worker.transcribe(samples.clone(), "auto".into(), String::new());
+            loop {
+                match w_rx.recv().unwrap() {
+                    ModelEvent::Transcribed(res) => {
+                        let formatted = crate::itn::format_cjk_ascii_spacing(
+                            &crate::itn::chinese_to_num(&res.text),
+                        );
+                        eprintln!(
+                            "  [ASR] {:.3}s | raw={} | itn={}",
+                            res.latency_sec, res.text, formatted
+                        );
+                        assert!(
+                            res.text.contains("同步会") && res.text.contains("语音识别"),
+                            "[{id}] unexpected text: {}",
+                            res.text
+                        );
+                        break;
+                    }
+                    ModelEvent::TranscribeError(e) => panic!("[{id}] transcribe error: {e}"),
+                    _ => {}
+                }
+            }
+
+            prev_id = Some(id);
+        }
+
+        // Finally, test deleting the CURRENTLY ACTIVE GPU/mmap model (qwen3-asr-1.7b-q5)
+        if let Some(last_id) = prev_id {
+            worker.delete_model(last_id.to_string(), models_dir.clone());
+            let mut saw_unloaded = false;
+            loop {
+                match w_rx.recv().unwrap() {
+                    ModelEvent::Unloaded => {
+                        saw_unloaded = true;
+                        eprintln!("  [DEL-ACTIVE] Unloaded active model {last_id} cleanly");
+                    }
+                    ModelEvent::Deleted { ok, message, .. } => {
+                        eprintln!("  [DEL-ACTIVE] ok={ok} {message}");
+                        assert!(saw_unloaded, "active model should emit Unloaded before Deleted");
+                        assert!(ok, "delete active {last_id} failed: {message}");
+                        assert!(!is_model_installed(&models_dir, find_spec(last_id).unwrap()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        worker.stop();
+        let _ = fs::remove_dir_all(&root);
+        eprintln!("\n========== ALL 5 MODELS FULL MATRIX PASSED ==========");
+    }
 }
