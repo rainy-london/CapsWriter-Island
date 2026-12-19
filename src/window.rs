@@ -56,16 +56,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW,
     GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND,
-    MA_NOACTIVATE, MSG, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_EVENT: u32 = 0x8000 + 201;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 
 const TIMER_ANIM: usize = 1;
 const TIMER_REDISCOVER: usize = 2;
@@ -146,6 +148,7 @@ pub struct IslandApp {
     win_y: i32,
     current_monitor: HMONITOR,
     fullscreen_occluded: bool,
+    needs_surface_recovery: bool,
     expand_upward: bool,
     hits: HitRects,
 
@@ -309,6 +312,7 @@ impl IslandApp {
             win_y: 0,
             current_monitor: primary_monitor_handle(),
             fullscreen_occluded: false,
+            needs_surface_recovery: false,
             expand_upward,
             hits: HitRects::default(),
             hover_x: -1.0,
@@ -401,14 +405,15 @@ impl IslandApp {
             }
             "custom" => {
                 if let (Some(cx), Some(top)) = (self.config.custom_x, self.config.custom_y) {
+                    let pill_h_px = (self.cur_pill_h * scale).round() as i32;
+                    let (clamped_cx, clamped_top) = clamp_custom_anchor(cx, top, work, pill_h_px);
                     let work_h = (work.bottom - work.top) as f32;
-                    self.expand_upward = (top - work.top) as f32 > work_h * 0.62;
-                    self.win_x = cx - phys_w / 2;
+                    self.expand_upward = (clamped_top - work.top) as f32 > work_h * 0.62;
+                    self.win_x = clamped_cx - phys_w / 2;
                     if self.expand_upward {
-                        let pill_h_px = (self.cur_pill_h * scale).round() as i32;
-                        self.win_y = top + pill_h_px + edge_px - phys_h;
+                        self.win_y = clamped_top + pill_h_px + edge_px - phys_h;
                     } else {
-                        self.win_y = top - edge_px;
+                        self.win_y = clamped_top - edge_px;
                     }
                 } else {
                     self.expand_upward = false;
@@ -430,9 +435,37 @@ impl IslandApp {
         self.present();
     }
 
+    fn reassert_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn on_display_or_driver_reset(&mut self) {
+        self.needs_surface_recovery = self.renderer.recreate_render_target().is_err();
+        self.apply_position_from_config();
+        self.reassert_topmost();
+        self.present();
+    }
+
     fn refresh_environment(&mut self) {
         if self.dragging {
             return;
+        }
+        // 0. Retry Direct2D surface recovery after GPU driver reinstall / TDR / display reset
+        if self.needs_surface_recovery && self.renderer.recreate_render_target().is_ok() {
+            self.needs_surface_recovery = false;
+            self.apply_position_from_config();
+            self.reassert_topmost();
+            self.present();
         }
         // 1. Follow active monitor across multi-monitor setups (when using top_center / bottom_right)
         if self.config.follow_active_monitor && self.config.position_mode != "custom" {
@@ -745,15 +778,20 @@ impl IslandApp {
             copied_active: self.copied_until.map(|u| now < u).unwrap_or(false),
             copied_history_idx: self.copied_history_idx,
         };
-        self.hits = self
+        let (hits, ok) = self
             .renderer
             .render_and_present(self.hwnd, self.win_x, self.win_y, &snap);
+        self.hits = hits;
+        if !ok {
+            self.needs_surface_recovery = true;
+        }
     }
 
     // ---------- State transitions ----------
 
     fn on_recording_started(&mut self, hotkey: String) {
         self.refresh_environment();
+        self.reassert_topmost();
         if !hotkey.is_empty() && self.config.hotkey_label.is_empty() {
             self.hotkey_label = hotkey;
         }
@@ -1419,6 +1457,7 @@ unsafe extern "system" fn wnd_proc(
 
     if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
         app.tray.add();
+        app.on_display_or_driver_reset();
         return LRESULT(0);
     }
 
@@ -1515,6 +1554,14 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED | WM_POWERBROADCAST => {
+            app.on_display_or_driver_reset();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            app.apply_position_from_config();
+            LRESULT(0)
+        }
         WM_CLOSE => {
             app.quit();
             LRESULT(0)
@@ -1528,6 +1575,14 @@ unsafe extern "system" fn wnd_proc(
 }
 
 // ---------- Win32 OS utilities ----------
+
+fn clamp_custom_anchor(cx: i32, top: i32, work: RECT, pill_h_px: i32) -> (i32, i32) {
+    let min_x = work.left + 60;
+    let max_x = (work.right - 60).max(min_x);
+    let min_y = work.top + 4;
+    let max_y = (work.bottom - pill_h_px.max(24) - 4).max(min_y);
+    (cx.clamp(min_x, max_x), top.clamp(min_y, max_y))
+}
 
 fn primary_monitor_handle() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
@@ -2035,5 +2090,63 @@ mod tests {
         assert!(big_items[0].text.starts_with("0:"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renderer_recovers_after_target_recreation_and_clamps_custom_anchor() {
+        let mut renderer = D2DRenderer::new(120.0).expect("init D2DRenderer");
+        renderer
+            .recreate_render_target()
+            .expect("recreate Direct2D render target");
+
+        let dark = get_theme("dark");
+        let snap = RenderSnapshot {
+            theme: dark,
+            state: IslandState::Idle,
+            log_connected: true,
+            hotkey_label: "Caps",
+            warning_text: "",
+            busy_text: "",
+            notice_text: "",
+            result_text: "",
+            result_latency: 0.0,
+            result_refined: false,
+            result_duration_sec: 5.0,
+            result_remaining_sec: 0.0,
+            result_scroll: 0.0,
+            result_max_scroll: 0.0,
+            history: &[],
+            history_open: false,
+            history_scroll: 0,
+            cur_pill_w: 112.0,
+            cur_pill_h: 28.0,
+            cur_opacity: 0.8,
+            cur_card_prog: 0.0,
+            cur_card_w: 320.0,
+            cur_card_h: 100.0,
+            expand_upward: false,
+            pulse_phase: 0.0,
+            spin_angle: 0.0,
+            rec_elapsed_sec: 0,
+            dots_phase: 0,
+            bars: [0.14; BAR_COUNT],
+            hover_x: -1.0,
+            hover_y: -1.0,
+            hovering_surface: false,
+            copied_active: false,
+            copied_history_idx: None,
+        };
+        let hits = renderer.render_to_surface(&snap);
+        assert!(!hits.pill.is_empty());
+
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(clamp_custom_anchor(-500, -100, work, 35), (60, 4));
+        assert_eq!(clamp_custom_anchor(3000, 1500, work, 35), (1860, 1001));
+        assert_eq!(clamp_custom_anchor(960, 40, work, 35), (960, 40));
     }
 }

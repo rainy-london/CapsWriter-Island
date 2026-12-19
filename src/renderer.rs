@@ -355,11 +355,30 @@ impl D2DRenderer {
         if (new_dpi - self.dpi).abs() < 0.5 {
             return Ok(());
         }
+        self.dpi = new_dpi;
+        self.recreate_render_target()
+    }
+
+    /// Recreate Direct2D factory, render target, and GDI DIB surface after GPU driver
+    /// updates, TDR resets, DWM restarts, or display topology changes (`D2DERR_RECREATE_TARGET`).
+    pub fn recreate_render_target(&mut self) -> Result<()> {
         unsafe {
-            let new_rt = create_dc_render_target(&self.d2d_factory, new_dpi)?;
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let stroke = factory.CreateStrokeStyle(&stroke_props, None)?;
+            let new_rt = create_dc_render_target(&factory, self.dpi)?;
             let (mem_dc, bitmap, old_obj, dib_bits, phys_w, phys_h) =
-                create_dib_surface(new_dpi)?;
+                create_dib_surface(self.dpi)?;
+
             self.destroy_dib();
+            self.d2d_factory = factory;
+            self.stroke_round = stroke;
             self.rt = new_rt;
             self.mem_dc = mem_dc;
             self.bitmap = bitmap;
@@ -367,7 +386,6 @@ impl D2DRenderer {
             self.dib_bits = dib_bits;
             self.phys_w = phys_w;
             self.phys_h = phys_h;
-            self.dpi = new_dpi;
         }
         Ok(())
     }
@@ -413,8 +431,26 @@ impl D2DRenderer {
         win_x: i32,
         win_y: i32,
         snap: &RenderSnapshot<'_>,
-    ) -> HitRects {
-        let hits = self.render_to_surface(snap);
+    ) -> (HitRects, bool) {
+        let (mut hits, draw_ok) = self.render_to_surface_checked(snap);
+        if !draw_ok {
+            return (hits, false);
+        }
+        if self.present_dib(hwnd, win_x, win_y).is_ok() {
+            return (hits, true);
+        }
+        // Retry once with a fresh D2D/GDI surface if DWM/driver reset invalidated our surface
+        if self.recreate_render_target().is_ok() {
+            let (retry_hits, retry_ok) = self.render_to_surface_checked(snap);
+            hits = retry_hits;
+            if retry_ok && self.present_dib(hwnd, win_x, win_y).is_ok() {
+                return (hits, true);
+            }
+        }
+        (hits, false)
+    }
+
+    fn present_dib(&self, hwnd: HWND, win_x: i32, win_y: i32) -> Result<()> {
         unsafe {
             let pt_dst = POINT { x: win_x, y: win_y };
             let size = SIZE {
@@ -428,7 +464,7 @@ impl D2DRenderer {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            UpdateLayeredWindow(
                 hwnd,
                 HDC::default(),
                 Some(&pt_dst),
@@ -438,12 +474,32 @@ impl D2DRenderer {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            )
         }
-        hits
     }
 
     pub fn render_to_surface(&mut self, snap: &RenderSnapshot<'_>) -> HitRects {
+        self.render_to_surface_checked(snap).0
+    }
+
+    fn render_to_surface_checked(&mut self, snap: &RenderSnapshot<'_>) -> (HitRects, bool) {
+        match self.draw_frame_once(snap) {
+            Ok(hits) => (hits, true),
+            Err(_) => {
+                // Direct2D device loss (D2DERR_RECREATE_TARGET) after GPU driver reload / TDR / DWM reset
+                if self.recreate_render_target().is_ok() {
+                    match self.draw_frame_once(snap) {
+                        Ok(hits) => (hits, true),
+                        Err(_) => (HitRects::default(), false),
+                    }
+                } else {
+                    (HitRects::default(), false)
+                }
+            }
+        }
+    }
+
+    fn draw_frame_once(&self, snap: &RenderSnapshot<'_>) -> Result<HitRects> {
         let mut hits = HitRects::default();
 
         unsafe {
@@ -453,7 +509,7 @@ impl D2DRenderer {
             }
 
             if snap.cur_opacity <= 0.015 {
-                return hits;
+                return Ok(hits);
             }
 
             let bind_rect = RECT {
@@ -462,9 +518,7 @@ impl D2DRenderer {
                 right: self.phys_w,
                 bottom: self.phys_h,
             };
-            if self.rt.BindDC(self.mem_dc, &bind_rect).is_err() {
-                return hits;
-            }
+            self.rt.BindDC(self.mem_dc, &bind_rect)?;
 
             self.rt.BeginDraw();
             self.rt.Clear(Some(&D2D1_COLOR_F {
@@ -493,10 +547,10 @@ impl D2DRenderer {
             // 2. Draw main Dynamic Island capsule pill
             self.paint_pill(snap, pill_rect, snap.cur_opacity);
 
-            let _ = self.rt.EndDraw(None, None);
+            self.rt.EndDraw(None, None)?;
         }
 
-        hits
+        Ok(hits)
     }
 
     /// Save the current premultiplied BGRA surface composited over a solid RGB backdrop as BMP (for visual QC).
