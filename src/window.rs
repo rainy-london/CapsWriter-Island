@@ -2731,9 +2731,9 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         ModelRowState {
             id: "fun-asr-nano".into(),
             name: "Fun-ASR-Nano".into(),
-            tag: "均衡 · Phase 2 即将支持".into(),
+            tag: "GPU 均衡 · 高准确率".into(),
             approx_mb: 796,
-            engine_ready: false,
+            engine_ready: true,
             installed: false,
             disk_bytes: 0,
             is_active: false,
@@ -2744,9 +2744,9 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         ModelRowState {
             id: "paraformer".into(),
             name: "Paraformer + 标点".into(),
-            tag: "纯 CPU · Phase 2 即将支持".into(),
+            tag: "纯 CPU 零显存 · 自带标点".into(),
             approx_mb: 488,
-            engine_ready: false,
+            engine_ready: true,
             installed: false,
             disk_bytes: 0,
             is_active: false,

@@ -1,6 +1,6 @@
 [package]
 name = "capswriter-island"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 edition = "2021"
 description = "Standalone pure-Rust offline Windows voice input app with a minimalist Direct2D Dynamic Island HUD and built-in multi-model ASR manager."
 license = "MIT"

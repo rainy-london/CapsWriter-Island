@@ -1,15 +1,18 @@
 //! Pluggable offline ASR inference layer (pure-Rust DSP + dynamic ONNX Runtime & llama.cpp).
 //! Designed cleanly with zero Win32 UI coupling for future cross-platform portability.
 
+pub mod fun_asr_nano;
 pub mod gguf_embd;
 pub mod llama_ffi;
 pub mod mel;
+pub mod paraformer;
 pub mod qwen3;
 pub mod sensevoice;
 
+use half::f16;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::{TensorElementType, ValueType};
+use ort::value::{DynValue, TensorElementType, ValueType};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -120,6 +123,19 @@ pub fn session_first_input_is_f16(sess: &Session) -> bool {
     false
 }
 
+pub fn extract_f32_or_f16(val: &DynValue) -> Result<(Vec<i64>, Vec<f32>), String> {
+    if let Ok((shape, data)) = val.try_extract_tensor::<f32>() {
+        return Ok((shape.iter().copied().collect(), data.to_vec()));
+    }
+    if let Ok((shape, data)) = val.try_extract_tensor::<f16>() {
+        return Ok((
+            shape.iter().copied().collect(),
+            data.iter().map(|v| v.to_f32()).collect(),
+        ));
+    }
+    Err("无法提取 ONNX 输出张量 (既非 f32 也非 f16)".into())
+}
+
 /// Load a built-in ASR engine by model ID from `model_dir`.
 pub fn load_engine_for_model(
     model_id: &str,
@@ -133,29 +149,43 @@ pub fn load_engine_for_model(
             Ok(Box::new(eng))
         }
         "sensevoice-small" => {
-            let eng = sensevoice::SenseVoiceEngine::load(model_id, model_dir, runtime_dir, use_gpu)?;
+            let eng =
+                sensevoice::SenseVoiceEngine::load(model_id, model_dir, runtime_dir, use_gpu)?;
             Ok(Box::new(eng))
         }
-        "fun-asr-nano" | "paraformer" => Err(format!(
-            "引擎 {model_id} 将在 Phase 2 接入，当前可先使用 Qwen3-ASR 或 SenseVoice-Small"
-        )),
+        "fun-asr-nano" => {
+            let eng =
+                fun_asr_nano::FunAsrNanoEngine::load(model_id, model_dir, runtime_dir, use_gpu)?;
+            Ok(Box::new(eng))
+        }
+        "paraformer" => {
+            let eng =
+                paraformer::ParaformerEngine::load(model_id, model_dir, runtime_dir, use_gpu)?;
+            Ok(Box::new(eng))
+        }
         other => Err(format!("未知模型 ID: {other}")),
     }
 }
 
-/// Find a file by exact name or suffix inside `dir` (handles nested zip extraction folders cleanly).
+/// Find a file by exact name inside `dir` up to depth 3 (handles nested zip extraction folders cleanly).
 pub fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
+    find_file_recursive(dir, filename, 3)
+}
+
+fn find_file_recursive(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf> {
     let direct = dir.join(filename);
     if direct.is_file() {
         return Some(direct);
+    }
+    if depth == 0 {
+        return None;
     }
     let entries = std::fs::read_dir(dir).ok()?;
     for ent in entries.flatten() {
         let p = ent.path();
         if p.is_dir() {
-            let nested = p.join(filename);
-            if nested.is_file() {
-                return Some(nested);
+            if let Some(found) = find_file_recursive(&p, filename, depth - 1) {
+                return Some(found);
             }
         }
     }

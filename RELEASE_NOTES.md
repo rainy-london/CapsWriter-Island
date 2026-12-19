@@ -1,15 +1,20 @@
-# CapsWriter-Island v0.2.2
+# CapsWriter-Island v1.0.0
 
-本次为稳定性修复版本，解决显卡驱动更新、休眠唤醒或显示环境变化后悬浮窗可能渲染失效隐身的问题。
+CapsWriter-Island 现已升级为纯 Rust 独立运行的 Windows 离线语音输入工具（主程序约 3.2 MB，无需 Python 环境），并在桌面灵动岛中内置了完整的模型下载、导入、热切换与删除管理抽屉，同时保留兼容旧版 CapsWriter-Offline 日志联动的伴侣模式。
 
-## 修复内容
+## 主要更新
 
-- **Direct2D 设备丢失自动恢复**：渲染帧时检测 `BindDC`、`EndDraw` 与 `UpdateLayeredWindow` 状态，遇到显卡驱动更新、TDR 重置或 DWM 重启导致的 `D2DERR_RECREATE_TARGET` 失效后，自动重建 Direct2D 渲染目标与离屏表面并立即重绘；驱动重装空窗期内会保持自动重试，完成后自行恢复显示。
-- **显示环境变化与置顶维护**：新增监听 `WM_DISPLAYCHANGE`、`WM_DWMCOMPOSITIONCHANGED`、`WM_POWERBROADCAST`、`WM_SETTINGCHANGE` 与资源管理器重启事件，分辨率变化、插拔显示器或休眠唤醒后自动刷新缩放比例并恢复置顶层级。
-- **自定义位置边界保护**：当副屏断开或分辨率缩小时，自定义拖拽位置的悬浮窗会自动约束在当前屏幕可见工作区内，避免掉出屏幕外（不覆盖原保存坐标）。
+- **四套纯 Rust 离线语音引擎内置**：
+  - `Qwen3-ASR 1.7B (Q5_K / Q4_K)`：DirectML ONNX + Vulkan llama.cpp，兼顾高精度与中英混读表现。
+  - `SenseVoice-Small`：纯 ONNX 轻量极速引擎，自带标点，CPU 与 GPU 均可流畅运行。
+  - `Fun-ASR-Nano`：DirectML + Vulkan 均衡引擎，支持上下文提示词。
+  - `Paraformer + Punct-CT-Transformer`：纯 CPU 零显存方案，下载时自动配套拉取标点模型。
+- **灵动岛内置模型管理抽屉**：在悬浮窗内直接查看磁盘占用、切换国内加速 / GitHub 直连下载源、实时显示下载进度与网速并支持随时取消；支持对本地已有模型目录进行同盘硬链接秒速导入；切换模型或删除模型前自动安全卸载并释放显存，删除需二次点击确认防误触。
+- **原生本地语音输入全链路**：新增 Win32 低级全局快捷键钩子（支持长按短按透传与单击切换）、WASAPI 16 kHz 录音与 9 柱声波一体化采样、纯 Rust 音素 RAG 热词纠错（完整兼容 `hot.txt` 与 `hot-rule.txt`，修改即热重载）、中文数字 ITN 规整，以及不污染剪贴板的原生 `SendInput` Unicode 上屏（支持特定应用自动剪贴板粘贴并还原）。
+- **兼容旧版伴侣模式**：右键菜单「运行模式」支持在“内置离线引擎模式”与“旧版 CapsWriter-Offline 伴侣模式”之间随时热切。
 
-## 使用方式
+## 下载与使用
 
-1. 下载下方附件中的 `CapsWriter-Island.exe`（Windows 10/11 64 位，免安装，约 510 KB）。
-2. 双击运行即可自动连接已启动的 `CapsWriter-Offline`（或直接右键启动），配置与历史记录分别保存在同目录的 `config.json` 与 `history.json`。
-3. 如需一键开关，可为 `CapsWriter-Island.exe` 创建桌面快捷方式并在目标末尾加上 `--toggle`。
+1. **完整便携包（推荐新用户与独立版用户）**：下载 `CapsWriter-Island-v1.0.0-windows-x64.zip`，解压后双击 `CapsWriter-Island.exe`。首次启动会自动弹出「模型管理」抽屉，按需下载或导入本地已有模型即可使用。
+2. **仅升级主程序**：若同目录已有 `runtime/` 动态库或仅使用伴侣模式，直接下载单独的 `CapsWriter-Island.exe` 覆盖即可。
+3. 所有配置（`config.json`）、热词（`hot.txt` / `hot-rule.txt`）、历史记录（`history.json`）与模型（`models/`）均存放在程序同目录，不写系统安装目录。

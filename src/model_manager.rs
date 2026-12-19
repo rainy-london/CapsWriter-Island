@@ -21,13 +21,19 @@ use windows::Win32::Networking::WinHttp::{
 };
 
 #[derive(Debug, Clone)]
+pub struct ArchivePart {
+    pub archive_name: &'static str,
+    pub target_subdir: &'static str,
+    pub required_files: &'static [&'static str],
+}
+
+#[derive(Debug, Clone)]
 pub struct ModelSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub tag: &'static str,
     pub approx_mb: u32,
-    pub archive_name: &'static str,
-    pub required_files: &'static [&'static str],
+    pub archives: &'static [ArchivePart],
     pub engine_ready: bool,
 }
 
@@ -37,12 +43,15 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         name: "Qwen3-ASR 1.7B (Q5_K)",
         tag: "GPU 旗舰 · 精度最高",
         approx_mb: 1861,
-        archive_name: "Qwen3-ASR-1.7B-q5_k.zip",
-        required_files: &[
-            "qwen3_asr_encoder_frontend.onnx",
-            "qwen3_asr_encoder_backend.onnx",
-            "qwen3_asr_llm.gguf",
-        ],
+        archives: &[ArchivePart {
+            archive_name: "Qwen3-ASR-1.7B-q5_k.zip",
+            target_subdir: "",
+            required_files: &[
+                "qwen3_asr_encoder_frontend.onnx",
+                "qwen3_asr_encoder_backend.onnx",
+                "qwen3_asr_llm.gguf",
+            ],
+        }],
         engine_ready: true,
     },
     ModelSpec {
@@ -50,12 +59,15 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         name: "Qwen3-ASR 1.7B (Q4_K)",
         tag: "GPU 推荐 · 省显存",
         approx_mb: 1345,
-        archive_name: "Qwen3-ASR-1.7B-q4_k.zip",
-        required_files: &[
-            "qwen3_asr_encoder_frontend.onnx",
-            "qwen3_asr_encoder_backend.onnx",
-            "qwen3_asr_llm.gguf",
-        ],
+        archives: &[ArchivePart {
+            archive_name: "Qwen3-ASR-1.7B-q4_k.zip",
+            target_subdir: "",
+            required_files: &[
+                "qwen3_asr_encoder_frontend.onnx",
+                "qwen3_asr_encoder_backend.onnx",
+                "qwen3_asr_llm.gguf",
+            ],
+        }],
         engine_ready: true,
     },
     ModelSpec {
@@ -63,36 +75,50 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         name: "SenseVoice-Small",
         tag: "CPU / GPU 极速轻量",
         approx_mb: 414,
-        archive_name: "Sensevoice-Small-ONNX.zip",
-        required_files: &[
-            "SenseVoice-Encoder.fp16.onnx",
-            "SenseVoice-CTC.fp16.onnx",
-            "tokenizer.bpe.model",
-        ],
+        archives: &[ArchivePart {
+            archive_name: "Sensevoice-Small-ONNX.zip",
+            target_subdir: "",
+            required_files: &[
+                "SenseVoice-Encoder.fp16.onnx",
+                "SenseVoice-CTC.fp16.onnx",
+                "tokenizer.bpe.model",
+            ],
+        }],
         engine_ready: true,
     },
     ModelSpec {
         id: "fun-asr-nano",
         name: "Fun-ASR-Nano",
-        tag: "均衡 · Phase 2 即将支持",
+        tag: "GPU 均衡 · 高准确率",
         approx_mb: 796,
-        archive_name: "Fun-ASR-Nano-GGUF.zip",
-        required_files: &[
-            "Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx",
-            "Fun-ASR-Nano-CTC.fp16.onnx",
-            "Fun-ASR-Nano-Decoder.q5_k.gguf",
-            "tokens.txt",
-        ],
-        engine_ready: false,
+        archives: &[ArchivePart {
+            archive_name: "Fun-ASR-Nano-GGUF.zip",
+            target_subdir: "",
+            required_files: &[
+                "Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx",
+                "Fun-ASR-Nano-Decoder.q5_k.gguf",
+            ],
+        }],
+        engine_ready: true,
     },
     ModelSpec {
         id: "paraformer",
         name: "Paraformer + 标点",
-        tag: "纯 CPU · Phase 2 即将支持",
+        tag: "纯 CPU 零显存 · 自带标点",
         approx_mb: 488,
-        archive_name: "Paraformer.zip",
-        required_files: &["model.onnx", "tokens.txt"],
-        engine_ready: false,
+        archives: &[
+            ArchivePart {
+                archive_name: "Paraformer.zip",
+                target_subdir: "asr",
+                required_files: &["model.onnx", "tokens.txt"],
+            },
+            ArchivePart {
+                archive_name: "Punct-CT-Transformer.zip",
+                target_subdir: "punct",
+                required_files: &["model.onnx"],
+            },
+        ],
+        engine_ready: true,
     },
 ];
 
@@ -154,9 +180,29 @@ pub fn is_model_installed(models_root: &Path, spec: &ModelSpec) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    spec.required_files
-        .iter()
-        .all(|f| find_file_in_dir(&dir, f).is_some())
+    if spec.id == "paraformer" {
+        let asr_sub = dir.join("asr");
+        let has_asr = if asr_sub.is_dir() {
+            find_file_in_dir(&asr_sub, "model.onnx").is_some()
+                && find_file_in_dir(&asr_sub, "tokens.txt").is_some()
+        } else {
+            find_file_in_dir(&dir, "model.onnx").is_some()
+                && find_file_in_dir(&dir, "tokens.txt").is_some()
+        };
+        return has_asr;
+    }
+    spec.archives.iter().all(|part| {
+        let base = if part.target_subdir.is_empty() {
+            dir.clone()
+        } else {
+            dir.join(part.target_subdir)
+        };
+        base.is_dir()
+            && part
+                .required_files
+                .iter()
+                .all(|f| find_file_in_dir(&base, f).is_some())
+    })
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {
@@ -206,10 +252,9 @@ pub fn next_mirror(mirror: &str) -> &'static str {
     }
 }
 
-pub fn download_urls_for(spec: &ModelSpec, mirror: &str) -> Vec<String> {
+pub fn download_urls_for_archive(archive_name: &str, mirror: &str) -> Vec<String> {
     let gh = format!(
-        "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/{}",
-        spec.archive_name
+        "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/{archive_name}"
     );
     let gh_proxy_1 = format!("https://ghfast.top/{gh}");
     let gh_proxy_2 = format!("https://gh-proxy.org/{gh}");
@@ -221,6 +266,21 @@ pub fn download_urls_for(spec: &ModelSpec, mirror: &str) -> Vec<String> {
     }
 }
 
+fn link_or_copy(src: &Path, dst: &Path) -> Result<bool, String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        Ok(true)
+    } else {
+        fs::copy(src, dst).map_err(|e| format!("复制模型文件失败: {e}"))?;
+        Ok(false)
+    }
+}
+
 /// Import an existing local folder containing required files for `model_id` into `models_root/<id>`.
 /// Uses instant NTFS hard links when on the same volume, falling back to file copy across volumes.
 pub fn import_local_model(
@@ -229,30 +289,64 @@ pub fn import_local_model(
     src_dir: &Path,
 ) -> Result<String, String> {
     let spec = find_spec(model_id).ok_or_else(|| format!("未知模型 {model_id}"))?;
-    let mut found_files: Vec<(&str, PathBuf)> = Vec::new();
-    for &req in spec.required_files {
-        let Some(p) = find_file_in_dir(src_dir, req) else {
-            return Err(format!("所选目录缺少必需文件：{req}"));
-        };
-        found_files.push((req, p));
-    }
-
     let dst_dir = model_dir_for(models_root, model_id);
-    fs::create_dir_all(&dst_dir).map_err(|e| format!("创建模型目录失败: {e}"))?;
-
     let mut linked = 0usize;
     let mut copied = 0usize;
-    for (name, src_path) in found_files {
-        let dst_path = dst_dir.join(name);
-        if dst_path.exists() {
-            let _ = fs::remove_file(&dst_path);
-        }
-        if fs::hard_link(&src_path, &dst_path).is_ok() {
+
+    if model_id == "paraformer" {
+        let tok_path = find_file_in_dir(src_dir, "tokens.txt")
+            .ok_or_else(|| "所选目录缺少必需文件：tokens.txt".to_string())?;
+        let asr_model_path = tok_path
+            .parent()
+            .map(|p| p.join("model.onnx"))
+            .filter(|p| p.is_file())
+            .or_else(|| find_file_in_dir(src_dir, "model.onnx"))
+            .ok_or_else(|| "所选目录缺少必需文件：model.onnx".to_string())?;
+
+        let asr_dst = dst_dir.join("asr");
+        if link_or_copy(&asr_model_path, &asr_dst.join("model.onnx"))? {
             linked += 1;
         } else {
-            fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("复制模型文件 {name} 失败: {e}"))?;
             copied += 1;
+        }
+        if link_or_copy(&tok_path, &asr_dst.join("tokens.txt"))? {
+            linked += 1;
+        } else {
+            copied += 1;
+        }
+
+        // Optional: also auto-import sibling Punct-CT-Transformer if present under src_dir
+        if let Some(punc_src) = find_punct_onnx_in_dir(src_dir, &asr_model_path) {
+            let punc_dst = dst_dir.join("punct");
+            if link_or_copy(&punc_src, &punc_dst.join("model.onnx"))? {
+                linked += 1;
+            } else {
+                copied += 1;
+            }
+        }
+    } else {
+        let mut found_files: Vec<(&str, &str, PathBuf)> = Vec::new();
+        for part in spec.archives {
+            for &req in part.required_files {
+                let Some(p) = find_file_in_dir(src_dir, req) else {
+                    return Err(format!("所选目录缺少必需文件：{req}"));
+                };
+                found_files.push((part.target_subdir, req, p));
+            }
+        }
+
+        fs::create_dir_all(&dst_dir).map_err(|e| format!("创建模型目录失败: {e}"))?;
+        for (subdir, name, src_path) in found_files {
+            let dst_path = if subdir.is_empty() {
+                dst_dir.join(name)
+            } else {
+                dst_dir.join(subdir).join(name)
+            };
+            if link_or_copy(&src_path, &dst_path)? {
+                linked += 1;
+            } else {
+                copied += 1;
+            }
         }
     }
 
@@ -263,7 +357,31 @@ pub fn import_local_model(
     }
 }
 
-/// Start streaming download + extraction of `model_id` in a background thread.
+fn find_punct_onnx_in_dir(root: &Path, exclude: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, exclude: &Path, depth: usize) -> Option<PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.file_name().and_then(|n| n.to_str()) == Some("model.onnx")
+                && p != exclude
+            {
+                let path_low = p.to_string_lossy().to_ascii_lowercase();
+                if path_low.contains("punct") || path_low.contains("ct-transformer") {
+                    return Some(p);
+                }
+            } else if p.is_dir() && depth > 0 {
+                if let Some(found) = walk(&p, exclude, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(root, exclude, 3)
+}
+
+/// Start streaming download + extraction of `model_id` (supports single or multi-archive specs).
 /// Returns a cancel flag that aborts the download immediately when set to `true`.
 pub fn spawn_model_download<F>(
     models_root: PathBuf,
@@ -291,102 +409,160 @@ where
 
             let dl_dir = models_root.join(".downloads");
             let _ = fs::create_dir_all(&dl_dir);
-            let part_path = dl_dir.join(format!("{}.zip.part", spec.id));
-            let _ = fs::remove_file(&part_path);
-
-            let urls = download_urls_for(spec, &mirror);
-            let mut last_err = "下载失败".to_string();
-            let mut downloaded_ok = false;
-
-            for url in urls {
-                if cancel_bg.load(Ordering::Relaxed) {
-                    last_err = "已取消下载".into();
-                    break;
-                }
-                let _ = fs::remove_file(&part_path);
-                let res = winhttp_download_file(
-                    &url,
-                    &part_path,
-                    &cancel_bg,
-                    |done, total, speed_bps| {
-                        let prog = if total > 0 {
-                            (done as f32 / total as f32).clamp(0.0, 0.99)
-                        } else {
-                            0.0
-                        };
-                        let speed_mb = speed_bps / (1024.0 * 1024.0);
-                        let label = if total > 0 {
-                            format!("{:.0}% · {:.1} MB/s", prog * 100.0, speed_mb)
-                        } else {
-                            format!("{} · {:.1} MB/s", format_bytes(done), speed_mb)
-                        };
-                        on_event(ModelEvent::DownloadProgress {
-                            model_id: model_id.clone(),
-                            progress: prog,
-                            label,
-                        });
-                    },
-                );
-                match res {
-                    Ok(()) => {
-                        downloaded_ok = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = e;
-                        if cancel_bg.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if !downloaded_ok {
-                let _ = fs::remove_file(&part_path);
+            let final_dir = model_dir_for(&models_root, spec.id);
+            let staging_dir = models_root.join(format!(".staging_{}", spec.id));
+            let _ = fs::remove_dir_all(&staging_dir);
+            if let Err(e) = fs::create_dir_all(&staging_dir) {
                 on_event(ModelEvent::DownloadFinished {
                     model_id,
                     ok: false,
-                    message: last_err,
+                    message: format!("创建暂存目录失败: {e}"),
                 });
                 return;
             }
 
-            on_event(ModelEvent::DownloadProgress {
-                model_id: model_id.clone(),
-                progress: 0.99,
-                label: "正在解压...".into(),
-            });
+            let total_parts = spec.archives.len().max(1);
 
-            match extract_model_zip(&part_path, &models_root, spec) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&part_path);
+            for (part_idx, part) in spec.archives.iter().enumerate() {
+                if cancel_bg.load(Ordering::Relaxed) {
+                    let _ = fs::remove_dir_all(&staging_dir);
                     on_event(ModelEvent::DownloadFinished {
                         model_id,
-                        ok: true,
-                        message: format!("{} 下载完成", spec.name),
+                        ok: false,
+                        message: "已取消下载".into(),
                     });
+                    return;
                 }
-                Err(e) => {
+
+                let part_path = dl_dir.join(format!("{}_part{}.zip.part", spec.id, part_idx));
+                let _ = fs::remove_file(&part_path);
+                let urls = download_urls_for_archive(part.archive_name, &mirror);
+                let mut last_err = "下载失败".to_string();
+                let mut downloaded_ok = false;
+
+                let part_base = part_idx as f32 / total_parts as f32;
+                let part_span = 1.0 / total_parts as f32;
+                let prefix = if total_parts > 1 {
+                    format!("[{}/{}] ", part_idx + 1, total_parts)
+                } else {
+                    String::new()
+                };
+
+                for url in urls {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        last_err = "已取消下载".into();
+                        break;
+                    }
                     let _ = fs::remove_file(&part_path);
+                    let res = winhttp_download_file(
+                        &url,
+                        &part_path,
+                        &cancel_bg,
+                        |done, total, speed_bps| {
+                            let local_prog = if total > 0 {
+                                (done as f32 / total as f32).clamp(0.0, 0.98)
+                            } else {
+                                0.0
+                            };
+                            let overall_prog =
+                                (part_base + local_prog * part_span * 0.95).clamp(0.0, 0.99);
+                            let speed_mb = speed_bps / (1024.0 * 1024.0);
+                            let label = if total > 0 {
+                                format!("{prefix}{:.0}% · {:.1} MB/s", local_prog * 100.0, speed_mb)
+                            } else {
+                                format!("{prefix}{} · {:.1} MB/s", format_bytes(done), speed_mb)
+                            };
+                            on_event(ModelEvent::DownloadProgress {
+                                model_id: model_id.clone(),
+                                progress: overall_prog,
+                                label,
+                            });
+                        },
+                    );
+                    match res {
+                        Ok(()) => {
+                            downloaded_ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            if cancel_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !downloaded_ok {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    on_event(ModelEvent::DownloadFinished {
+                        model_id,
+                        ok: false,
+                        message: last_err,
+                    });
+                    return;
+                }
+
+                on_event(ModelEvent::DownloadProgress {
+                    model_id: model_id.clone(),
+                    progress: (part_base + part_span * 0.96).clamp(0.0, 0.99),
+                    label: format!("{prefix}正在解压..."),
+                });
+
+                let target_dir = if part.target_subdir.is_empty() {
+                    staging_dir.clone()
+                } else {
+                    staging_dir.join(part.target_subdir)
+                };
+                let extract_res =
+                    extract_archive_part(&part_path, &models_root, &target_dir, part, spec.id);
+                let _ = fs::remove_file(&part_path);
+                if let Err(e) = extract_res {
+                    let _ = fs::remove_dir_all(&staging_dir);
                     on_event(ModelEvent::DownloadFinished {
                         model_id,
                         ok: false,
                         message: e,
                     });
+                    return;
                 }
             }
+
+            let _ = fs::remove_dir_all(&final_dir);
+            if let Err(e) = fs::rename(&staging_dir, &final_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                on_event(ModelEvent::DownloadFinished {
+                    model_id,
+                    ok: false,
+                    message: format!("提交模型目录失败: {e}"),
+                });
+                return;
+            }
+
+            on_event(ModelEvent::DownloadFinished {
+                model_id,
+                ok: true,
+                message: format!("{} 下载完成", spec.name),
+            });
         })
         .ok();
 
     cancel
 }
 
-fn extract_model_zip(zip_path: &Path, models_root: &Path, spec: &ModelSpec) -> Result<(), String> {
+fn extract_archive_part(
+    zip_path: &Path,
+    models_root: &Path,
+    target_dir: &Path,
+    part: &ArchivePart,
+    spec_id: &str,
+) -> Result<(), String> {
     let file = File::open(zip_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("压缩包损坏或格式无效: {e}"))?;
 
-    let tmp_dir = models_root.join(format!(".extract_{}", spec.id));
+    let tmp_dir = models_root.join(format!(".extract_{spec_id}"));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
@@ -410,18 +586,13 @@ fn extract_model_zip(zip_path: &Path, models_root: &Path, spec: &ModelSpec) -> R
         }
     }
 
-    // Flatten required files cleanly into final `models_root/<spec.id>`
-    let final_dir = model_dir_for(models_root, spec.id);
-    let _ = fs::remove_dir_all(&final_dir);
-    fs::create_dir_all(&final_dir).map_err(|e| format!("创建目标模型目录失败: {e}"))?;
-
-    for &req in spec.required_files {
+    fs::create_dir_all(target_dir).map_err(|e| format!("创建目标模型目录失败: {e}"))?;
+    for &req in part.required_files {
         let Some(src) = find_file_in_dir(&tmp_dir, req) else {
             let _ = fs::remove_dir_all(&tmp_dir);
-            let _ = fs::remove_dir_all(&final_dir);
             return Err(format!("压缩包内缺少必需文件：{req}"));
         };
-        let dst = final_dir.join(req);
+        let dst = target_dir.join(req);
         if fs::rename(&src, &dst).is_err() {
             fs::copy(&src, &dst).map_err(|e| format!("移动文件 {req} 失败: {e}"))?;
         }
