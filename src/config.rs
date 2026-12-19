@@ -193,7 +193,10 @@ impl IslandConfig {
             return Self::default();
         }
         match fs::read_to_string(path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+            Ok(content) => {
+                let clean = content.trim_start_matches('\u{feff}');
+                serde_json::from_str(clean).unwrap_or_default()
+            }
             Err(_) => Self::default(),
         }
     }
@@ -220,5 +223,22 @@ pub fn format_hotkey_label(key: &str) -> String {
         "space" => "Space".to_string(),
         "" => "Caps".to_string(),
         other => other.to_ascii_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_load_handles_utf8_bom_cleanly() {
+        let p = std::env::temp_dir().join(format!("cw_cfg_bom_{}.json", std::process::id()));
+        let json_with_bom = "\u{feff}{\"hotkey\":\"f4\",\"hold_mode\":false,\"theme\":\"light\"}\n";
+        fs::write(&p, json_with_bom).unwrap();
+        let cfg = IslandConfig::load(&p);
+        let _ = fs::remove_file(&p);
+        assert_eq!(cfg.hotkey, "f4");
+        assert!(!cfg.hold_mode);
+        assert_eq!(cfg.theme, "light");
     }
 }

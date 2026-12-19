@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
@@ -102,17 +103,20 @@ impl GlobalHotkey {
             .spawn(move || {
                 unsafe {
                     tid_clone.store(GetCurrentThreadId(), Ordering::SeqCst);
+                    let hmod: HINSTANCE = GetModuleHandleW(None)
+                        .map(|h| h.into())
+                        .unwrap_or_default();
                     let kb_hook = SetWindowsHookExW(
                         WH_KEYBOARD_LL,
                         Some(keyboard_hook_proc),
-                        HINSTANCE::default(),
+                        hmod,
                         0,
                     )
                     .ok();
                     let ms_hook = SetWindowsHookExW(
                         WH_MOUSE_LL,
                         Some(mouse_hook_proc),
-                        HINSTANCE::default(),
+                        hmod,
                         0,
                     )
                     .ok();

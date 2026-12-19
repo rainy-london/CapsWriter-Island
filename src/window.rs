@@ -2339,7 +2339,8 @@ fn load_history(path: &Path, limit: usize) -> Vec<HistoryItem> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut items: Vec<HistoryItem> = serde_json::from_str(&content).unwrap_or_default();
+    let clean = content.trim_start_matches('\u{feff}');
+    let mut items: Vec<HistoryItem> = serde_json::from_str(clean).unwrap_or_default();
     let cap = limit.max(1);
     if items.len() > cap {
         items.truncate(cap);

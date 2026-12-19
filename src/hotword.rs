@@ -364,7 +364,7 @@ impl HotwordEngine {
         self.entries.clear();
         self.index.clear();
 
-        for raw in content.lines() {
+        for raw in content.trim_start_matches('\u{feff}').lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -419,7 +419,7 @@ impl HotwordEngine {
 
     pub fn load_rules_str(&mut self, content: &str) -> usize {
         self.rules.clear();
-        for raw in content.lines() {
+        for raw in content.trim_start_matches('\u{feff}').lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
