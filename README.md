@@ -1,22 +1,20 @@
 # CapsWriter-Island
 
-Windows 离线语音输入工具与桌面悬浮胶囊，使用纯 Rust（Win32、Direct2D、WASAPI）编写，主程序约 3.2 MB，解压即用，不依赖 Python 环境。
-
-项目思路与热词格式源自 [CapsWriter-Offline](https://github.com/HaujetZhao/CapsWriter-Offline)（MIT）。从 `v1.0.0` 起，CapsWriter-Island 已内置完整的本地录音、离线语音识别、音素热词纠错、中文数字规整（ITN）与自动上屏功能，并在悬浮窗内集成了模型管理抽屉，可以直接下载、导入、切换和删除离线模型。如果仍习惯配合原有 CapsWriter-Offline 使用，也可以在菜单中切换回伴侣模式。
+一体化的 Windows 纯 Rust 离线语音输入工具，自带桌面灵动岛悬浮状态栏与内置模型管理，主程序约 3.2 MB，解压即用，无需下载原版 Python 程序或配置任何运行环境。
 
 ![演示](assets/demo.gif)
 
 ## 简介
 
-早期版本只监听 CapsWriter-Offline 的日志来显示录音状态与结果气泡，使用时仍需同时运行服务端、客户端和悬浮窗几个进程，切换模型也要手动下载解压并修改配置。
+本项目的思路和热词格式源自 [CapsWriter-Offline](https://github.com/HaujetZhao/CapsWriter-Offline)（MIT）。在 `v1.0.0` 之前，CapsWriter-Island 只是一个配合原版使用的外挂悬浮窗，需要先自行下载并运行 Python 版的 CapsWriter-Offline，再由本工具读取它的日志来显示录音状态和结果气泡，平时要同时维护服务端、客户端和悬浮窗几个进程。
 
-`v1.0.0` 把整条语音输入流程整合进了同一个 Rust 程序。按下快捷键后，程序通过 WASAPI 采集 16 kHz 音频并显示实时波形，松开后直接调用同目录 `runtime/` 下的 ONNX Runtime（DirectML / CPU）和 llama.cpp（Vulkan / CPU）动态库完成识别，经过本地热词替换与数字规整后自动输入到当前光标处，后台不再需要额外启动服务进程。
+从 `v1.0.0` 开始，我们已经把语音识别的核心流程和悬浮窗完整合并到了同一个 Rust 程序里，做成了真正独立的一体化软件，不再需要下载或依赖原版 Python 程序。按下快捷键后，程序直接通过 WASAPI 采集 16 kHz 音频并驱动实时波形，松开后调用同目录 `runtime/` 下的 ONNX Runtime（DirectML / CPU）和 llama.cpp（Vulkan / CPU）完成离线推理，再经过内置的音素热词纠错与中文数字规整（ITN）后自动输入到当前光标位置，全部环节都在单个进程内完成。如果老用户仍习惯配合原有的 CapsWriter-Offline 使用，也可以在右键菜单的「运行模式」里切回伴侣模式。
 
 ![状态与主题](assets/preview.png)
 
 ## 离线模型管理
 
-发布包本身不含模型文件。首次启动或右键点击「模型管理」后，悬浮窗会展开模型管理抽屉，支持在线下载（提供加速镜像与 GitHub 直连，默认复用 Windows 系统代理）、导入本地已有目录、运行时切换模型，以及释放显存后的二次确认删除。同盘导入会使用 NTFS 硬链接，不会额外占用磁盘空间。
+为了控制安装包体积，压缩包内没有预置模型权重，首次启动或在菜单里打开「模型管理」后可以直接在悬浮窗内按需下载。管理抽屉提供加速镜像与 GitHub 直连切换并默认复用 Windows 系统代理，也支持直接导入电脑里已有的本地模型目录（同盘通过 NTFS 硬链接导入，不会多占一份硬盘空间）；切换或删除模型时程序会先自动卸载当前引擎并释放显存，删除前需要二次点击确认，避免误删。
 
 ![内置模型管理抽屉](assets/models_manager.png)
 
