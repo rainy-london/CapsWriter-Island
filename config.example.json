@@ -1,6 +1,25 @@
 {
-  "capswriter_dir": "",
-  "log_file": "",
+  "app_mode": "standalone",
+  "active_model": "qwen3-asr-1.7b-q5",
+  "model_mirror": "mirror",
+  "use_gpu": true,
+  "hotkey": "caps_lock",
+  "hold_mode": true,
+  "suppress_hotkey": true,
+  "paste_mode": false,
+  "paste_apps": [
+    "WeiXin.exe",
+    "WeChat.exe",
+    "Telegram.exe"
+  ],
+  "trash_punc": "，。,.",
+  "trash_punc_thresh": 8,
+  "enable_itn": true,
+  "enable_hotwords": true,
+  "hotword_thresh": 0.85,
+  "enable_hot_rules": true,
+  "asr_language": "auto",
+  "asr_context": "",
   "theme": "dark",
   "position_mode": "top_center",
   "custom_x": null,
@@ -16,11 +35,13 @@
   "history_max_mb": 5.0,
   "enable_audio_meter": true,
   "enable_sound_cue": false,
+  "hotkey_label": "",
+  "capswriter_dir": "",
+  "log_file": "",
   "auto_launch_capswriter": false,
   "enable_udp_listener": false,
   "udp_listen_port": 6017,
   "enable_udp_control": false,
   "udp_control_host": "127.0.0.1",
-  "udp_control_port": 6018,
-  "hotkey_label": ""
+  "udp_control_port": 6018
 }

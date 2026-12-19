@@ -83,35 +83,121 @@ pub enum MenuItemKind {
 
 pub fn build_island_menu_items(
     status_text: &str,
-    log_connected: bool,
+    status_ready: bool,
     cw_running: bool,
     config: &IslandConfig,
     autostart_enabled: bool,
     restart_busy: bool,
 ) -> Vec<MenuItemKind> {
+    let standalone = config.is_standalone();
     let restart_en = !restart_busy;
+    let hk_low = config.hotkey.trim().to_ascii_lowercase();
+
     let mut items = vec![
         MenuItemKind::Header {
             text: status_text.to_string(),
-            connected: log_connected,
+            connected: status_ready,
         },
         MenuItemKind::Separator,
-        MenuItemKind::Action {
-            id: CMD_TOGGLE_HISTORY,
-            label: "展开 / 收起识别历史".into(),
+    ];
+
+    if standalone {
+        items.push(MenuItemKind::Action {
+            id: CMD_TOGGLE_MODELS,
+            label: "模型管理（下载 / 切换 / 删除）".into(),
             checked: false,
             enabled: true,
             danger: false,
-        },
-        MenuItemKind::Separator,
-        MenuItemKind::Action {
-            id: CMD_OPEN_HOT,
-            label: "编辑热词库 (hot.txt)".into(),
-            checked: false,
-            enabled: true,
-            danger: false,
-        },
-        MenuItemKind::Submenu {
+        });
+    }
+
+    items.push(MenuItemKind::Action {
+        id: CMD_TOGGLE_HISTORY,
+        label: "展开 / 收起识别历史".into(),
+        checked: false,
+        enabled: true,
+        danger: false,
+    });
+    items.push(MenuItemKind::Separator);
+    items.push(MenuItemKind::Action {
+        id: CMD_OPEN_HOT,
+        label: "编辑热词库 (hot.txt)".into(),
+        checked: false,
+        enabled: true,
+        danger: false,
+    });
+
+    if standalone {
+        items.push(MenuItemKind::Submenu {
+            label: "词库与文件".into(),
+            children: vec![
+                MenuItemKind::Action {
+                    id: CMD_OPEN_HOT,
+                    label: "音素热词 (hot.txt)".into(),
+                    checked: false,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_OPEN_HOT_RULE,
+                    label: "正则规则 (hot-rule.txt)".into(),
+                    checked: false,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Separator,
+                MenuItemKind::Action {
+                    id: CMD_OPEN_MODELS_DIR,
+                    label: "打开本地模型目录".into(),
+                    checked: false,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_OPEN_APP_DIR,
+                    label: "打开程序所在目录".into(),
+                    checked: false,
+                    enabled: true,
+                    danger: false,
+                },
+            ],
+        });
+        items.push(MenuItemKind::Submenu {
+            label: "录音快捷键".into(),
+            children: vec![
+                MenuItemKind::Action {
+                    id: CMD_HK_CAPS_HOLD,
+                    label: "CapsLock（长按说话）".into(),
+                    checked: (hk_low == "caps_lock" || hk_low == "capslock") && config.hold_mode,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_HK_CAPS_TOGGLE,
+                    label: "CapsLock（单击切换）".into(),
+                    checked: (hk_low == "caps_lock" || hk_low == "capslock") && !config.hold_mode,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_HK_RALT_TOGGLE,
+                    label: "右 Alt（单击切换）".into(),
+                    checked: (hk_low == "ralt" || hk_low == "alt_gr" || hk_low == "right_alt")
+                        && !config.hold_mode,
+                    enabled: true,
+                    danger: false,
+                },
+                MenuItemKind::Action {
+                    id: CMD_HK_X2_HOLD,
+                    label: "鼠标侧键 X2（长按说话）".into(),
+                    checked: hk_low == "x2" && config.hold_mode,
+                    enabled: true,
+                    danger: false,
+                },
+            ],
+        });
+    } else {
+        items.push(MenuItemKind::Submenu {
             label: "词库与配置".into(),
             children: vec![
                 MenuItemKind::Action {
@@ -158,34 +244,122 @@ pub fn build_island_menu_items(
                     danger: false,
                 },
             ],
+        });
+        items.push(MenuItemKind::Separator);
+        if cw_running {
+            items.push(MenuItemKind::Action {
+                id: CMD_RESTART_CLIENT,
+                label: "仅重启 CapsWriter 客户端（快速）".into(),
+                checked: false,
+                enabled: restart_en,
+                danger: false,
+            });
+            items.push(MenuItemKind::Action {
+                id: CMD_RESTART_ALL,
+                label: "重启 CapsWriter 全部服务".into(),
+                checked: false,
+                enabled: restart_en,
+                danger: false,
+            });
+        } else {
+            items.push(MenuItemKind::Action {
+                id: CMD_RESTART_ALL,
+                label: "启动 CapsWriter-Offline".into(),
+                checked: false,
+                enabled: restart_en,
+                danger: false,
+            });
+        }
+    }
+
+    let mut prefs_children = vec![
+        MenuItemKind::Action {
+            id: CMD_TOGGLE_HIDE_IDLE,
+            label: "待机时自动隐藏".into(),
+            checked: config.hide_when_idle,
+            enabled: true,
+            danger: false,
+        },
+        MenuItemKind::Action {
+            id: CMD_TOGGLE_FULLSCREEN_HIDE,
+            label: "全屏时自动避让".into(),
+            checked: config.auto_hide_fullscreen,
+            enabled: true,
+            danger: false,
+        },
+        MenuItemKind::Action {
+            id: CMD_TOGGLE_FOLLOW_MONITOR,
+            label: "跟随活动屏幕（多屏）".into(),
+            checked: config.follow_active_monitor,
+            enabled: true,
+            danger: false,
         },
         MenuItemKind::Separator,
+        MenuItemKind::Action {
+            id: CMD_TOGGLE_AUDIO_METER,
+            label: "实时麦克风声波".into(),
+            checked: config.enable_audio_meter,
+            enabled: true,
+            danger: false,
+        },
+        MenuItemKind::Action {
+            id: CMD_TOGGLE_SOUND_CUE,
+            label: "录音提示音".into(),
+            checked: config.enable_sound_cue,
+            enabled: true,
+            danger: false,
+        },
+        MenuItemKind::Action {
+            id: CMD_TOGGLE_PERSIST_HISTORY,
+            label: "保存识别历史到本地".into(),
+            checked: config.persist_history,
+            enabled: true,
+            danger: false,
+        },
     ];
 
-    if cw_running {
-        items.push(MenuItemKind::Action {
-            id: CMD_RESTART_CLIENT,
-            label: "仅重启 CapsWriter 客户端（快速）".into(),
-            checked: false,
-            enabled: restart_en,
+    if standalone {
+        prefs_children.push(MenuItemKind::Separator);
+        prefs_children.push(MenuItemKind::Action {
+            id: CMD_TOGGLE_USE_GPU,
+            label: "GPU 硬件加速 (DML / Vulkan)".into(),
+            checked: config.use_gpu,
+            enabled: true,
             danger: false,
         });
-        items.push(MenuItemKind::Action {
-            id: CMD_RESTART_ALL,
-            label: "重启 CapsWriter 全部服务".into(),
-            checked: false,
-            enabled: restart_en,
+        prefs_children.push(MenuItemKind::Action {
+            id: CMD_TOGGLE_ITN,
+            label: "中文数字自动转换 (ITN)".into(),
+            checked: config.enable_itn,
+            enabled: true,
+            danger: false,
+        });
+        prefs_children.push(MenuItemKind::Action {
+            id: CMD_TOGGLE_PASTE_MODE,
+            label: "使用剪贴板粘贴上屏".into(),
+            checked: config.paste_mode,
+            enabled: true,
             danger: false,
         });
     } else {
-        items.push(MenuItemKind::Action {
-            id: CMD_RESTART_ALL,
-            label: "启动 CapsWriter-Offline".into(),
-            checked: false,
-            enabled: restart_en,
+        prefs_children.push(MenuItemKind::Separator);
+        prefs_children.push(MenuItemKind::Action {
+            id: CMD_TOGGLE_AUTO_LAUNCH_CW,
+            label: "随本工具自动启动 CapsWriter".into(),
+            checked: config.auto_launch_capswriter,
+            enabled: true,
             danger: false,
         });
     }
+
+    prefs_children.push(MenuItemKind::Separator);
+    prefs_children.push(MenuItemKind::Action {
+        id: CMD_TOGGLE_AUTOSTART,
+        label: "开机自动启动".into(),
+        checked: autostart_enabled,
+        enabled: true,
+        danger: false,
+    });
 
     items.extend([
         MenuItemKind::Separator,
@@ -269,83 +443,47 @@ pub fn build_island_menu_items(
         },
         MenuItemKind::Submenu {
             label: "偏好设置".into(),
+            children: prefs_children,
+        },
+        MenuItemKind::Submenu {
+            label: "运行模式".into(),
             children: vec![
                 MenuItemKind::Action {
-                    id: CMD_TOGGLE_HIDE_IDLE,
-                    label: "待机时自动隐藏".into(),
-                    checked: config.hide_when_idle,
+                    id: CMD_MODE_STANDALONE,
+                    label: "独立一体化模式（内置 Rust 引擎）".into(),
+                    checked: standalone,
                     enabled: true,
                     danger: false,
                 },
                 MenuItemKind::Action {
-                    id: CMD_TOGGLE_FULLSCREEN_HIDE,
-                    label: "全屏时自动避让".into(),
-                    checked: config.auto_hide_fullscreen,
-                    enabled: true,
-                    danger: false,
-                },
-                MenuItemKind::Action {
-                    id: CMD_TOGGLE_FOLLOW_MONITOR,
-                    label: "跟随活动屏幕（多屏）".into(),
-                    checked: config.follow_active_monitor,
-                    enabled: true,
-                    danger: false,
-                },
-                MenuItemKind::Separator,
-                MenuItemKind::Action {
-                    id: CMD_TOGGLE_AUDIO_METER,
-                    label: "实时麦克风声波".into(),
-                    checked: config.enable_audio_meter,
-                    enabled: true,
-                    danger: false,
-                },
-                MenuItemKind::Action {
-                    id: CMD_TOGGLE_SOUND_CUE,
-                    label: "录音提示音".into(),
-                    checked: config.enable_sound_cue,
-                    enabled: true,
-                    danger: false,
-                },
-                MenuItemKind::Action {
-                    id: CMD_TOGGLE_PERSIST_HISTORY,
-                    label: "保存识别历史到本地".into(),
-                    checked: config.persist_history,
-                    enabled: true,
-                    danger: false,
-                },
-                MenuItemKind::Separator,
-                MenuItemKind::Action {
-                    id: CMD_TOGGLE_AUTO_LAUNCH_CW,
-                    label: "随本工具自动启动 CapsWriter".into(),
-                    checked: config.auto_launch_capswriter,
-                    enabled: true,
-                    danger: false,
-                },
-                MenuItemKind::Action {
-                    id: CMD_TOGGLE_AUTOSTART,
-                    label: "开机自动启动".into(),
-                    checked: autostart_enabled,
+                    id: CMD_MODE_COMPANION,
+                    label: "CapsWriter-Offline 伴侣模式".into(),
+                    checked: !standalone,
                     enabled: true,
                     danger: false,
                 },
             ],
         },
         MenuItemKind::Separator,
-        MenuItemKind::Action {
+    ]);
+
+    if !standalone {
+        items.push(MenuItemKind::Action {
             id: CMD_SELECT_DIR,
             label: "选择 CapsWriter 目录...".into(),
             checked: false,
             enabled: true,
             danger: false,
-        },
-        MenuItemKind::Action {
-            id: CMD_QUIT,
-            label: "退出 CapsWriter-Island".into(),
-            checked: false,
-            enabled: true,
-            danger: true,
-        },
-    ]);
+        });
+    }
+
+    items.push(MenuItemKind::Action {
+        id: CMD_QUIT,
+        label: "退出 CapsWriter-Island".into(),
+        checked: false,
+        enabled: true,
+        danger: true,
+    });
 
     items
 }
@@ -1658,7 +1796,7 @@ pub fn render_menu_qc_snapshots(out_dir: &Path) -> Result<()> {
     let gfx = MenuGfx::new()?;
     let cfg = IslandConfig::default();
     let items = build_island_menu_items(
-        "已连接日志：CapsWriter-Offline",
+        "已就绪：Qwen3-ASR 1.7B (Q5_K)",
         true,
         true,
         &cfg,

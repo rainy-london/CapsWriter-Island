@@ -1,9 +1,13 @@
 /target/
 /dist/
+/runtime/
+/models/
 Cargo.lock
 
 # Local runtime configuration & history (keep config.example.json tracked)
 config.json
 history.json
 history.json.tmp
+hot.txt
+hot-rule.txt
 *.log

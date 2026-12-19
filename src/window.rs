@@ -1,23 +1,34 @@
 //! Native Win32 focus-free layered Dynamic Island window, state machine, and interactions.
 
-use crate::audio_meter::{AudioLevelMeter, BAR_COUNT};
+use crate::audio_capture::{AudioCapturer, BAR_COUNT};
 use crate::config::IslandConfig;
 use crate::controller::{open_path_in_shell, CapsWriterController};
 use crate::discovery::{
     detect_client_settings, is_capswriter_running, resolve_client_log_path,
 };
+use crate::hotkey::{GlobalHotkey, HotkeyEvent};
+use crate::hotword::{ensure_default_hot_files, HotwordEngine};
+use crate::itn;
 use crate::menu::{build_island_menu_items, show_modern_context_menu};
+use crate::model_manager::{
+    dir_size_bytes, find_spec, format_bytes, import_local_model, is_model_installed,
+    mirror_display_name, model_dir_for, next_mirror, spawn_model_download, AsrWorker, ModelEvent,
+    ModelRowState, MODEL_CATALOG,
+};
 use crate::monitor::{CapsWriterMonitor, MonitorEvent};
+use crate::output;
 use crate::renderer::{
     format_idle_label, format_result_pill_title, D2DRenderer, HistoryItem, HitRects, IslandState,
-    RenderSnapshot, CANVAS_H, CANVAS_W, MAX_VISIBLE_HISTORY, PILL_EDGE_PAD, RESULT_BODY_MAX_H,
+    ModelBtnAction, RenderSnapshot, CANVAS_H, CANVAS_W, MAX_VISIBLE_HISTORY, MODELS_CARD_W,
+    MODEL_ROW_H, PILL_EDGE_PAD, RESULT_BODY_MAX_H,
 };
 use crate::sound;
 use crate::theme::{get_theme, IslandTheme};
 use crate::tray::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -81,6 +92,8 @@ const AUTOSTART_VALUE: PCWSTR = w!("CapsWriterIsland");
 #[derive(Debug)]
 pub enum AppEvent {
     Monitor(MonitorEvent),
+    Hotkey(HotkeyEvent),
+    Model(ModelEvent),
     Ipc(String),
     RestartFinished(bool, String),
 }
@@ -100,13 +113,20 @@ pub struct IslandApp {
     hwnd: HWND,
     config_path: PathBuf,
     history_path: PathBuf,
+    hot_path: PathBuf,
+    hot_rule_path: PathBuf,
+    models_dir: PathBuf,
+    runtime_dir: PathBuf,
     config: IslandConfig,
     theme: IslandTheme,
     renderer: D2DRenderer,
     tray: TrayManager,
     monitor: CapsWriterMonitor,
     controller: CapsWriterController,
-    audio_meter: AudioLevelMeter,
+    audio_capturer: AudioCapturer,
+    hotkey_hook: GlobalHotkey,
+    asr_worker: AsrWorker,
+    hotwords: HotwordEngine,
     queue: EventQueue,
     taskbar_created_msg: u32,
 
@@ -124,6 +144,13 @@ pub struct IslandApp {
     history: Vec<HistoryItem>,
     history_open: bool,
     history_scroll: usize,
+    models_open: bool,
+    loaded_model_id: Option<String>,
+    loading_model_id: Option<String>,
+    downloads: HashMap<String, (f32, String, Arc<AtomicBool>)>,
+    confirm_delete: Option<(String, Instant)>,
+    model_rows_cache: Vec<ModelRowState>,
+    model_total_disk_cache: String,
     demo_active: bool,
 
     rec_start_ts: Instant,
@@ -234,6 +261,22 @@ impl IslandApp {
             },
         );
 
+        let hk_q = Arc::clone(&queue);
+        let hotkey_hook = GlobalHotkey::start(
+            &config.hotkey,
+            config.hold_mode,
+            config.suppress_hotkey,
+            config.is_standalone(),
+            move |evt| {
+                post_app_event(hwnd_raw, &hk_q, AppEvent::Hotkey(evt));
+            },
+        );
+
+        let asr_q = Arc::clone(&queue);
+        let asr_worker = AsrWorker::start(move |evt| {
+            post_app_event(hwnd_raw, &asr_q, AppEvent::Model(evt));
+        });
+
         ipc_hook(hwnd_raw, Arc::clone(&queue));
 
         if let Some(ref d) = initial_cw_dir {
@@ -252,8 +295,19 @@ impl IslandApp {
         } else {
             config.idle_opacity.clamp(0.25, 1.0)
         };
-        let audio_meter = AudioLevelMeter::new(config.enable_audio_meter);
+        let audio_capturer = AudioCapturer::new(config.enable_audio_meter);
         let history_path = IslandConfig::history_path_for(&config_path);
+        let hot_path = IslandConfig::hot_path_for(&config_path);
+        let hot_rule_path = IslandConfig::hot_rule_path_for(&config_path);
+        let models_dir = IslandConfig::models_dir_for(&config_path);
+        let runtime_dir = IslandConfig::runtime_dir_for(&config_path);
+
+        let mut hotwords = HotwordEngine::new(config.hotword_thresh);
+        if config.is_standalone() {
+            ensure_default_hot_files(&hot_path, &hot_rule_path);
+            hotwords.bind_files(hot_path.clone(), hot_rule_path.clone());
+        }
+
         let initial_history = if config.persist_history {
             load_history(&history_path, config.history_limit)
         } else {
@@ -268,13 +322,20 @@ impl IslandApp {
             hwnd,
             config_path,
             history_path,
+            hot_path,
+            hot_rule_path,
+            models_dir,
+            runtime_dir,
             config,
             theme,
             renderer,
             tray,
             monitor,
             controller: CapsWriterController::new(),
-            audio_meter,
+            audio_capturer,
+            hotkey_hook,
+            asr_worker,
+            hotwords,
             queue,
             taskbar_created_msg,
             hotkey_label,
@@ -291,6 +352,13 @@ impl IslandApp {
             history: initial_history,
             history_open: false,
             history_scroll: 0,
+            models_open: false,
+            loaded_model_id: None,
+            loading_model_id: None,
+            downloads: HashMap::new(),
+            confirm_delete: None,
+            model_rows_cache: Vec::new(),
+            model_total_disk_cache: "0 MB".to_string(),
             demo_active: false,
             rec_start_ts: Instant::now(),
             result_remaining_sec: 0.0,
@@ -338,9 +406,14 @@ impl IslandApp {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetTimer(hwnd, TIMER_REDISCOVER, 4000, None);
             SetTimer(hwnd, TIMER_ENV_CHECK, 450, None);
+            (*app_ptr).refresh_models_cache();
             (*app_ptr).refresh_environment();
             (*app_ptr).present();
-            if (*app_ptr).config.auto_launch_capswriter
+            if (*app_ptr).config.is_standalone() {
+                if !start_demo {
+                    (*app_ptr).auto_load_startup_model();
+                }
+            } else if (*app_ptr).config.auto_launch_capswriter
                 && !is_capswriter_running()
                 && (*app_ptr).current_cw_dir().is_some()
             {
@@ -359,7 +432,10 @@ impl IslandApp {
 
             // Reclaim and drop cleanly
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let boxed = Box::from_raw(app_ptr);
+            let mut boxed = Box::from_raw(app_ptr);
+            boxed.hotkey_hook.stop();
+            boxed.audio_capturer.stop_discard();
+            boxed.asr_worker.stop();
             boxed.monitor.stop();
             drop(boxed);
             CoUninitialize();
@@ -583,7 +659,9 @@ impl IslandApp {
                 (w, 34.0)
             }
             IslandState::Idle => {
-                if self.history_open {
+                if self.models_open {
+                    (118.0, 34.0)
+                } else if self.history_open {
                     let title = format!("识别历史 ({})", self.history.len());
                     let w = (self.renderer.measure_pill_text(&title) + 34.0).max(128.0);
                     (w, 34.0)
@@ -597,6 +675,11 @@ impl IslandApp {
     }
 
     fn target_card_size(&self) -> (f32, f32, bool) {
+        if self.models_open {
+            let rows = self.model_rows_cache.len().max(1) as f32;
+            let h = 38.0 + 12.0 + rows * MODEL_ROW_H + 36.0;
+            return (MODELS_CARD_W, h, true);
+        }
         if self.history_open {
             let visible = self.history.len().clamp(1, MAX_VISIBLE_HISTORY);
             let h = if self.history.is_empty() {
@@ -650,6 +733,7 @@ impl IslandApp {
     fn target_opacity(&self) -> f32 {
         if self.state != IslandState::Idle
             || self.history_open
+            || self.models_open
             || self.hovering_surface
             || self.dragging
         {
@@ -693,6 +777,12 @@ impl IslandApp {
             }
         }
 
+        if let Some((_, until)) = &self.confirm_delete {
+            if now >= *until {
+                self.confirm_delete = None;
+            }
+        }
+
         let (tgt_pw, tgt_ph) = self.target_pill_size();
         let ease = 1.0 - (-16.0 * dt).exp();
         self.cur_pill_w += (tgt_pw - self.cur_pill_w) * ease;
@@ -713,16 +803,19 @@ impl IslandApp {
 
         if self.state == IslandState::Recording {
             self.pulse_phase = (self.pulse_phase + dt * 4.2) % (2.0 * PI);
-            self.bars = self.audio_meter.sample_bars(self.demo_active);
+            self.bars = self.audio_capturer.sample_bars(self.demo_active);
         } else if matches!(self.state, IslandState::Transcribing | IslandState::Busy) {
             self.spin_angle = (self.spin_angle + dt * 310.0) % 360.0;
         }
 
         self.present();
 
+        let card_settled = !show_card
+            || ((self.cur_card_w - tgt_cw).abs() < 0.4 && (self.cur_card_h - tgt_ch).abs() < 0.4);
         let settled = self.state == IslandState::Idle
-            && !self.history_open
             && self.copied_until.is_none()
+            && self.confirm_delete.is_none()
+            && card_settled
             && (self.cur_pill_w - tgt_pw).abs() < 0.35
             && (self.cur_pill_h - tgt_ph).abs() < 0.35
             && (self.cur_opacity - tgt_op).abs() < 0.01
@@ -733,6 +826,10 @@ impl IslandApp {
             self.cur_pill_h = tgt_ph;
             self.cur_opacity = tgt_op;
             self.cur_card_prog = tgt_prog;
+            if show_card {
+                self.cur_card_w = tgt_cw;
+                self.cur_card_h = tgt_ch;
+            }
             self.present();
             self.stop_animating();
         }
@@ -742,6 +839,8 @@ impl IslandApp {
         let now = Instant::now();
         let dots_phase = (now.elapsed().as_millis() / 330) as usize
             + (self.spin_angle as usize / 95);
+        let mirror_label = mirror_display_name(&self.config.model_mirror);
+        let confirm_del = self.confirm_delete.as_ref().map(|(id, _)| id.as_str());
         let snap = RenderSnapshot {
             theme: self.theme,
             state: self.state,
@@ -760,6 +859,11 @@ impl IslandApp {
             history: &self.history,
             history_open: self.history_open,
             history_scroll: self.history_scroll,
+            models_open: self.models_open,
+            model_rows: &self.model_rows_cache,
+            model_mirror_label: mirror_label,
+            model_total_disk: &self.model_total_disk_cache,
+            confirm_delete_id: confirm_del,
             cur_pill_w: self.cur_pill_w,
             cur_pill_h: self.cur_pill_h,
             cur_opacity: self.cur_opacity,
@@ -787,6 +891,193 @@ impl IslandApp {
         }
     }
 
+    // ---------- Standalone Model Manager & ASR lifecycle ----------
+
+    fn refresh_models_cache(&mut self) {
+        let mut rows = Vec::with_capacity(MODEL_CATALOG.len());
+        let mut total_bytes = 0u64;
+
+        for spec in MODEL_CATALOG {
+            let installed = is_model_installed(&self.models_dir, spec);
+            let disk_bytes = if installed {
+                dir_size_bytes(&model_dir_for(&self.models_dir, spec.id))
+            } else {
+                0
+            };
+            total_bytes += disk_bytes;
+            let (dl_prog, dl_lbl) = match self.downloads.get(spec.id) {
+                Some((p, l, _)) => (Some(*p), l.clone()),
+                None => (None, String::new()),
+            };
+            rows.push(ModelRowState {
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                tag: spec.tag.to_string(),
+                approx_mb: spec.approx_mb,
+                engine_ready: spec.engine_ready,
+                installed,
+                disk_bytes,
+                is_active: self.loaded_model_id.as_deref() == Some(spec.id),
+                is_loading: self.loading_model_id.as_deref() == Some(spec.id),
+                download_progress: dl_prog,
+                download_label: dl_lbl,
+            });
+        }
+
+        self.model_rows_cache = rows;
+        self.model_total_disk_cache = format_bytes(total_bytes);
+
+        if self.config.is_standalone() {
+            if let Some(ref lid) = self.loading_model_id {
+                let name = find_spec(lid).map(|s| s.name).unwrap_or(lid);
+                self.log_connected = false;
+                self.tray.set_status(format!("正在加载：{name}"));
+            } else if let Some(ref aid) = self.loaded_model_id {
+                let name = find_spec(aid).map(|s| s.name).unwrap_or(aid);
+                self.log_connected = true;
+                self.tray.set_status(format!("已就绪：{name}"));
+            } else {
+                self.log_connected = false;
+                let any_installed = self
+                    .model_rows_cache
+                    .iter()
+                    .any(|r| r.installed && r.engine_ready);
+                if any_installed {
+                    self.tray.set_status("模型未加载 · 打开「模型管理」切换".into());
+                } else {
+                    self.tray.set_status("未安装模型 · 打开「模型管理」下载".into());
+                }
+            }
+        }
+    }
+
+    fn auto_load_startup_model(&mut self) {
+        let preferred = self.config.active_model.clone();
+        if let Some(spec) = find_spec(&preferred) {
+            if spec.engine_ready && is_model_installed(&self.models_dir, spec) {
+                self.activate_model(&preferred);
+                return;
+            }
+        }
+        for spec in MODEL_CATALOG {
+            if spec.engine_ready && is_model_installed(&self.models_dir, spec) {
+                self.activate_model(spec.id);
+                return;
+            }
+        }
+        // First run with no installed model yet: pop open the Models Drawer cleanly.
+        self.models_open = true;
+        self.refresh_models_cache();
+        self.ensure_animating();
+    }
+
+    fn activate_model(&mut self, model_id: &str) {
+        let Some(spec) = find_spec(model_id) else {
+            self.on_warning("未知模型".into(), 2.4);
+            return;
+        };
+        if !spec.engine_ready {
+            self.on_warning("该引擎将在下一阶段支持".into(), 2.4);
+            return;
+        }
+        if !is_model_installed(&self.models_dir, spec) {
+            self.on_warning("模型文件不完整，请重新下载或导入".into(), 2.6);
+            return;
+        }
+        self.config.active_model = model_id.to_string();
+        self.save_config();
+        let mdir = model_dir_for(&self.models_dir, model_id);
+        self.asr_worker.load_model(
+            model_id.to_string(),
+            mdir,
+            self.runtime_dir.clone(),
+            self.config.use_gpu,
+        );
+    }
+
+    fn start_model_download(&mut self, model_id: String) {
+        if self.downloads.contains_key(&model_id) {
+            return;
+        }
+        let hwnd_raw = self.hwnd.0 as isize;
+        let q = Arc::clone(&self.queue);
+        let cancel = spawn_model_download(
+            self.models_dir.clone(),
+            model_id.clone(),
+            self.config.model_mirror.clone(),
+            move |ev| {
+                post_app_event(hwnd_raw, &q, AppEvent::Model(ev));
+            },
+        );
+        self.downloads
+            .insert(model_id, (0.0, "正在连接下载源...".into(), cancel));
+        self.refresh_models_cache();
+        self.present();
+    }
+
+    fn apply_standalone_hotkey(&mut self, key: &str, hold_mode: bool) {
+        self.config.hotkey = key.to_string();
+        self.config.hold_mode = hold_mode;
+        self.hotkey_label = self.config.display_hotkey();
+        self.hotkey_hook.update(
+            &self.config.hotkey,
+            self.config.hold_mode,
+            self.config.suppress_hotkey,
+            self.config.is_standalone(),
+        );
+        self.save_config();
+        let mode_str = if hold_mode { "长按说话" } else { "单击切换" };
+        self.on_notice(format!("快捷键已设为 {}（{mode_str}）", self.hotkey_label), 2.2);
+    }
+
+    fn switch_app_mode(&mut self, standalone: bool) {
+        if self.config.is_standalone() == standalone {
+            return;
+        }
+        self.audio_capturer.stop_discard();
+        self.hotkey_hook.force_reset_recording();
+        if standalone {
+            self.config.app_mode = "standalone".into();
+            self.hotkey_label = self.config.display_hotkey();
+            ensure_default_hot_files(&self.hot_path, &self.hot_rule_path);
+            self.hotwords
+                .bind_files(self.hot_path.clone(), self.hot_rule_path.clone());
+            self.hotkey_hook.update(
+                &self.config.hotkey,
+                self.config.hold_mode,
+                self.config.suppress_hotkey,
+                true,
+            );
+            self.save_config();
+            self.refresh_models_cache();
+            self.auto_load_startup_model();
+            self.on_notice("已切换到内置 Rust 离线引擎模式".into(), 2.2);
+        } else {
+            self.config.app_mode = "companion".into();
+            self.models_open = false;
+            self.hotkey_hook.update(
+                &self.config.hotkey,
+                self.config.hold_mode,
+                self.config.suppress_hotkey,
+                false,
+            );
+            self.asr_worker.unload_model();
+            let (cw_dir, log_path) =
+                resolve_client_log_path(&self.config.capswriter_dir, &self.config.log_file);
+            let hints = detect_client_settings(cw_dir.as_deref());
+            self.hotkey_label = if !self.config.hotkey_label.is_empty() {
+                self.config.hotkey_label.clone()
+            } else if !hints.hotkey.is_empty() {
+                hints.hotkey
+            } else {
+                "Caps".into()
+            };
+            self.monitor.set_log_path(log_path);
+            self.save_config();
+            self.on_notice("已切换到旧版 CapsWriter 伴侣模式".into(), 2.2);
+        }
+    }
+
     // ---------- State transitions ----------
 
     fn on_recording_started(&mut self, hotkey: String) {
@@ -796,9 +1087,11 @@ impl IslandApp {
             self.hotkey_label = hotkey;
         }
         self.history_open = false;
+        self.models_open = false;
         self.state = IslandState::Recording;
         self.rec_start_ts = Instant::now();
-        self.audio_meter.start();
+        let record_audio = self.config.is_standalone() && !self.demo_active;
+        self.audio_capturer.start(record_audio);
         if self.config.enable_sound_cue && !self.demo_active {
             sound::play_start_cue();
         }
@@ -807,7 +1100,7 @@ impl IslandApp {
     }
 
     fn on_recording_cancelled(&mut self) {
-        self.audio_meter.stop();
+        self.audio_capturer.stop_discard();
         if self.state == IslandState::Recording {
             self.state = IslandState::Idle;
         }
@@ -816,8 +1109,9 @@ impl IslandApp {
     }
 
     fn on_transcribing_started(&mut self) {
-        self.audio_meter.stop();
+        self.audio_capturer.stop_discard();
         self.history_open = false;
+        self.models_open = false;
         self.state = IslandState::Transcribing;
         if self.config.enable_sound_cue && !self.demo_active {
             sound::play_stop_cue();
@@ -827,7 +1121,7 @@ impl IslandApp {
     }
 
     fn on_result_received(&mut self, text: String, latency: f32, persist: bool) {
-        self.audio_meter.stop();
+        self.audio_capturer.stop_discard();
         let clean = text.trim().to_string();
         if clean.is_empty() {
             self.on_warning("未检测到语音".into(), 1.5);
@@ -839,6 +1133,7 @@ impl IslandApp {
         self.result_scroll = 0.0;
         self.recompute_result_scroll_bounds();
         self.history_open = false;
+        self.models_open = false;
         self.state = IslandState::Result;
         self.result_remaining_sec = self.config.result_duration_sec;
 
@@ -880,7 +1175,7 @@ impl IslandApp {
     }
 
     fn on_warning(&mut self, msg: String, duration_sec: f32) {
-        self.audio_meter.stop();
+        self.audio_capturer.stop_discard();
         self.warning_text = msg;
         self.state = IslandState::Warning;
         self.temp_state_until = Some(Instant::now() + Duration::from_secs_f32(duration_sec));
@@ -889,7 +1184,7 @@ impl IslandApp {
     }
 
     fn on_busy(&mut self, msg: String) {
-        self.audio_meter.stop();
+        self.audio_capturer.stop_discard();
         self.history_open = false;
         self.busy_text = msg;
         self.state = IslandState::Busy;
@@ -898,7 +1193,7 @@ impl IslandApp {
     }
 
     fn on_notice(&mut self, msg: String, duration_sec: f32) {
-        self.audio_meter.stop();
+        self.audio_capturer.stop_discard();
         self.history_open = false;
         self.notice_text = msg;
         self.state = IslandState::Notice;
@@ -914,6 +1209,7 @@ impl IslandApp {
         ) {
             return;
         }
+        self.models_open = false;
         self.history_open = !self.history_open;
         if self.history_open {
             self.state = IslandState::Idle;
@@ -922,8 +1218,27 @@ impl IslandApp {
         self.ensure_animating();
     }
 
+    fn toggle_models(&mut self) {
+        if matches!(self.state, IslandState::Recording | IslandState::Transcribing) {
+            return;
+        }
+        self.history_open = false;
+        self.models_open = !self.models_open;
+        if self.models_open {
+            self.refresh_models_cache();
+            if !matches!(self.state, IslandState::Busy) {
+                self.state = IslandState::Idle;
+            }
+        } else {
+            self.confirm_delete = None;
+        }
+        self.ensure_animating();
+    }
+
     fn dismiss_card(&mut self) {
         self.history_open = false;
+        self.models_open = false;
+        self.confirm_delete = None;
         if matches!(
             self.state,
             IslandState::Result | IslandState::Warning | IslandState::Notice
@@ -942,6 +1257,163 @@ impl IslandApp {
         }
     }
 
+    fn handle_hotkey_event(&mut self, evt: HotkeyEvent) {
+        if !self.config.is_standalone() {
+            return;
+        }
+        self.demo_active = false;
+        match evt {
+            HotkeyEvent::Start => {
+                if self.loading_model_id.is_some() {
+                    self.hotkey_hook.force_reset_recording();
+                    self.on_warning("模型正在加载，请稍候...".into(), 2.0);
+                    return;
+                }
+                if self.loaded_model_id.is_none() {
+                    self.hotkey_hook.force_reset_recording();
+                    self.models_open = true;
+                    self.refresh_models_cache();
+                    self.on_warning("请先下载或导入离线语音模型".into(), 2.6);
+                    return;
+                }
+                let hk = self.config.display_hotkey();
+                self.on_recording_started(hk);
+            }
+            HotkeyEvent::Cancel => {
+                self.on_recording_cancelled();
+            }
+            HotkeyEvent::Stop => {
+                if self.state != IslandState::Recording {
+                    return;
+                }
+                match self.audio_capturer.stop_and_take_16k() {
+                    Ok(audio) => {
+                        if audio.len() < 1600 {
+                            self.on_warning("录音时间太短".into(), 1.4);
+                            return;
+                        }
+                        self.on_transcribing_started();
+                        self.asr_worker.transcribe(
+                            audio,
+                            self.config.asr_language.clone(),
+                            self.config.asr_context.clone(),
+                        );
+                    }
+                    Err(err) => {
+                        self.on_warning(err, 2.6);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_model_event(&mut self, evt: ModelEvent) {
+        match evt {
+            ModelEvent::Loading { model_id, name } => {
+                self.loading_model_id = Some(model_id);
+                self.loaded_model_id = None;
+                self.refresh_models_cache();
+                self.on_busy(format!("正在加载 {name}..."));
+            }
+            ModelEvent::Loaded { model_id, name } => {
+                self.loading_model_id = None;
+                self.loaded_model_id = Some(model_id);
+                self.refresh_models_cache();
+                self.on_notice(format!("已就绪：{name}"), 2.2);
+            }
+            ModelEvent::LoadFailed { model_id: _, error } => {
+                self.loading_model_id = None;
+                self.loaded_model_id = None;
+                self.refresh_models_cache();
+                self.on_warning(format!("模型加载失败：{error}"), 4.0);
+            }
+            ModelEvent::Unloaded => {
+                self.loading_model_id = None;
+                self.loaded_model_id = None;
+                self.refresh_models_cache();
+                if self.state == IslandState::Busy {
+                    self.state = IslandState::Idle;
+                }
+                self.present();
+            }
+            ModelEvent::Transcribed(res) => {
+                let mut text = res.text.trim().to_string();
+                if !text.is_empty() {
+                    if self.config.enable_itn {
+                        text = itn::chinese_to_num(&text);
+                    }
+                    self.hotwords.set_threshold(self.config.hotword_thresh);
+                    self.hotwords.reload_if_changed();
+                    text = self.hotwords.apply(
+                        &text,
+                        self.config.enable_hotwords,
+                        self.config.enable_hot_rules,
+                    );
+                    text = itn::format_cjk_ascii_spacing(&text);
+                    text = output::strip_trailing_punc(
+                        &text,
+                        &self.config.trash_punc,
+                        self.config.trash_punc_thresh,
+                    );
+                }
+                if !text.is_empty() {
+                    let out_txt = text.clone();
+                    let paste_mode = self.config.paste_mode;
+                    let paste_apps = self.config.paste_apps.clone();
+                    std::thread::spawn(move || {
+                        output::output_text(&out_txt, paste_mode, &paste_apps);
+                    });
+                }
+                self.on_result_received(text, res.latency_sec, true);
+            }
+            ModelEvent::TranscribeError(err) => {
+                self.on_warning(err, 3.0);
+            }
+            ModelEvent::DownloadProgress {
+                model_id,
+                progress,
+                label,
+            } => {
+                if let Some(entry) = self.downloads.get_mut(&model_id) {
+                    entry.0 = progress;
+                    entry.1 = label;
+                }
+                self.refresh_models_cache();
+                self.present();
+            }
+            ModelEvent::DownloadFinished {
+                model_id,
+                ok,
+                message,
+            } => {
+                self.downloads.remove(&model_id);
+                self.refresh_models_cache();
+                if ok {
+                    if self.loaded_model_id.is_none() && self.loading_model_id.is_none() {
+                        self.activate_model(&model_id);
+                    } else {
+                        self.on_notice(message, 2.6);
+                    }
+                } else {
+                    self.on_warning(message, 3.4);
+                }
+            }
+            ModelEvent::Deleted {
+                model_id: _,
+                ok,
+                message,
+            } => {
+                self.confirm_delete = None;
+                self.refresh_models_cache();
+                if ok {
+                    self.on_notice(message, 2.2);
+                } else {
+                    self.on_warning(message, 3.0);
+                }
+            }
+        }
+    }
+
     fn drain_app_events(&mut self) {
         let drained: Vec<AppEvent> = {
             let Ok(mut q) = self.queue.lock() else {
@@ -952,30 +1424,39 @@ impl IslandApp {
 
         for evt in drained {
             match evt {
-                AppEvent::Monitor(me) => match me {
-                    MonitorEvent::RecordingStart { hotkey } => self.on_recording_started(hotkey),
-                    MonitorEvent::RecordingCancel => self.on_recording_cancelled(),
-                    MonitorEvent::TranscribingStart => self.on_transcribing_started(),
-                    MonitorEvent::Result { text, latency } => {
-                        self.on_result_received(text, latency, true)
+                AppEvent::Hotkey(he) => self.handle_hotkey_event(he),
+                AppEvent::Model(me) => self.handle_model_event(me),
+                AppEvent::Monitor(me) => {
+                    if self.config.is_standalone() {
+                        continue;
                     }
-                    MonitorEvent::ResultRefined { text, llm_polished } => {
-                        self.on_result_refined(text, llm_polished)
-                    }
-                    MonitorEvent::Warning { message } => {
-                        if !self.controller.is_busy() {
-                            self.on_warning(message, 2.6);
+                    match me {
+                        MonitorEvent::RecordingStart { hotkey } => {
+                            self.on_recording_started(hotkey)
+                        }
+                        MonitorEvent::RecordingCancel => self.on_recording_cancelled(),
+                        MonitorEvent::TranscribingStart => self.on_transcribing_started(),
+                        MonitorEvent::Result { text, latency } => {
+                            self.on_result_received(text, latency, true)
+                        }
+                        MonitorEvent::ResultRefined { text, llm_polished } => {
+                            self.on_result_refined(text, llm_polished)
+                        }
+                        MonitorEvent::Warning { message } => {
+                            if !self.controller.is_busy() {
+                                self.on_warning(message, 2.6);
+                            }
+                        }
+                        MonitorEvent::ServerConnected => {
+                            self.tray.set_state(TrayState::Idle);
+                        }
+                        MonitorEvent::StatusChanged { connected, label } => {
+                            self.log_connected = connected;
+                            self.tray.set_status(label);
+                            self.present();
                         }
                     }
-                    MonitorEvent::ServerConnected => {
-                        self.tray.set_state(TrayState::Idle);
-                    }
-                    MonitorEvent::StatusChanged { connected, label } => {
-                        self.log_connected = connected;
-                        self.tray.set_status(label);
-                        self.present();
-                    }
-                },
+                }
                 AppEvent::Ipc(cmd) => {
                     if cmd == "QUIT" {
                         self.quit();
@@ -1027,12 +1508,22 @@ impl IslandApp {
         }
     }
 
+    fn open_local_file(&mut self, path: &Path, label: &str) {
+        if !open_path_in_shell(path) {
+            self.on_warning(format!("未找到：{label}"), 2.4);
+        }
+    }
+
     fn show_menu_at_cursor(&mut self) {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let cw_running = is_capswriter_running();
+        let cw_running = if self.config.is_standalone() {
+            false
+        } else {
+            is_capswriter_running()
+        };
         let items = build_island_menu_items(
             self.tray.status_text(),
             self.log_connected,
@@ -1047,13 +1538,67 @@ impl IslandApp {
 
     fn handle_menu_command(&mut self, cmd: u32) {
         match cmd {
+            CMD_TOGGLE_MODELS => self.toggle_models(),
             CMD_TOGGLE_HISTORY => self.toggle_history(),
-            CMD_OPEN_HOT => self.open_cw_file("hot.txt"),
-            CMD_OPEN_HOT_RULE => self.open_cw_file("hot-rule.txt"),
+            CMD_OPEN_HOT => {
+                if self.config.is_standalone() {
+                    ensure_default_hot_files(&self.hot_path, &self.hot_rule_path);
+                    let p = self.hot_path.clone();
+                    self.open_local_file(&p, "hot.txt");
+                } else {
+                    self.open_cw_file("hot.txt");
+                }
+            }
+            CMD_OPEN_HOT_RULE => {
+                if self.config.is_standalone() {
+                    ensure_default_hot_files(&self.hot_path, &self.hot_rule_path);
+                    let p = self.hot_rule_path.clone();
+                    self.open_local_file(&p, "hot-rule.txt");
+                } else {
+                    self.open_cw_file("hot-rule.txt");
+                }
+            }
             CMD_OPEN_HOT_SERVER => self.open_cw_file("hot-server.txt"),
             CMD_OPEN_CFG_CLIENT => self.open_cw_file("config_client.py"),
             CMD_OPEN_CFG_SERVER => self.open_cw_file("config_server.py"),
             CMD_OPEN_CW_DIR => self.open_cw_file("."),
+            CMD_OPEN_MODELS_DIR => {
+                let _ = std::fs::create_dir_all(&self.models_dir);
+                let p = self.models_dir.clone();
+                self.open_local_file(&p, "models");
+            }
+            CMD_OPEN_APP_DIR => {
+                let p = IslandConfig::base_dir_for(&self.config_path);
+                self.open_local_file(&p, "程序目录");
+            }
+            CMD_HK_CAPS_HOLD => self.apply_standalone_hotkey("caps_lock", true),
+            CMD_HK_CAPS_TOGGLE => self.apply_standalone_hotkey("caps_lock", false),
+            CMD_HK_RALT_TOGGLE => self.apply_standalone_hotkey("ralt", false),
+            CMD_HK_X2_HOLD => self.apply_standalone_hotkey("x2", true),
+            CMD_TOGGLE_USE_GPU => {
+                self.config.use_gpu = !self.config.use_gpu;
+                self.save_config();
+                if let Some(aid) = self.loaded_model_id.clone() {
+                    self.activate_model(&aid);
+                } else {
+                    let msg = if self.config.use_gpu {
+                        "已开启 GPU 硬件加速"
+                    } else {
+                        "已切换为纯 CPU 推理"
+                    };
+                    self.on_notice(msg.into(), 2.0);
+                }
+            }
+            CMD_TOGGLE_ITN => {
+                self.config.enable_itn = !self.config.enable_itn;
+                self.save_config();
+            }
+            CMD_TOGGLE_PASTE_MODE => {
+                self.config.paste_mode = !self.config.paste_mode;
+                self.save_config();
+            }
+            CMD_MODE_STANDALONE => self.switch_app_mode(true),
+            CMD_MODE_COMPANION => self.switch_app_mode(false),
             CMD_RESTART_ALL => {
                 let launch_only = !is_capswriter_running();
                 self.trigger_restart(true, launch_only);
@@ -1120,7 +1665,8 @@ impl IslandApp {
             }
             CMD_TOGGLE_AUDIO_METER => {
                 self.config.enable_audio_meter = !self.config.enable_audio_meter;
-                self.audio_meter.set_enabled(self.config.enable_audio_meter);
+                self.audio_capturer
+                    .set_meter_enabled(self.config.enable_audio_meter);
                 self.save_config();
             }
             CMD_TOGGLE_SOUND_CUE => {
@@ -1146,7 +1692,9 @@ impl IslandApp {
                 let _ = set_autostart(target);
             }
             CMD_SELECT_DIR => {
-                if let Some(dir) = pick_folder_dialog(self.hwnd) {
+                if let Some(dir) =
+                    pick_folder_dialog(self.hwnd, w!("选择 CapsWriter-Offline 安装目录"))
+                {
                     self.config.capswriter_dir = dir.to_string_lossy().to_string();
                     self.config.log_file.clear();
                     self.save_config();
@@ -1165,6 +1713,9 @@ impl IslandApp {
     }
 
     fn try_rediscover(&mut self) {
+        if self.config.is_standalone() {
+            return;
+        }
         if let Some(p) = self.monitor.current_log_path() {
             if p.exists() {
                 return;
@@ -1190,7 +1741,12 @@ impl IslandApp {
     }
 
     fn quit(&mut self) {
-        self.audio_meter.stop();
+        for (_, _, cancel) in self.downloads.values() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.hotkey_hook.stop();
+        self.audio_capturer.stop_discard();
+        self.asr_worker.stop();
         self.monitor.stop();
         self.tray.remove();
         unsafe {
@@ -1217,6 +1773,11 @@ impl IslandApp {
             || self.hits.close_btn.contains(x, y)
             || self.hits.clear_btn.contains(x, y)
             || self.hits.history_rows.iter().any(|(_, r)| r.contains(x, y))
+            || self
+                .hits
+                .model_buttons
+                .iter()
+                .any(|(_, r)| r.contains(x, y))
     }
 
     fn copy_text(&mut self, text: &str, history_idx: Option<usize>) {
@@ -1300,6 +1861,72 @@ impl IslandApp {
             self.present();
             return;
         }
+        if self.models_open {
+            let hit_action = self
+                .hits
+                .model_buttons
+                .iter()
+                .find(|(_, r)| r.contains(x, y))
+                .map(|(a, _)| a.clone());
+            if let Some(action) = hit_action {
+                match action {
+                    ModelBtnAction::Download(id) => self.start_model_download(id),
+                    ModelBtnAction::CancelDownload(id) => {
+                        if let Some((_, label, flag)) = self.downloads.get_mut(&id) {
+                            flag.store(true, Ordering::SeqCst);
+                            *label = "正在取消...".into();
+                        }
+                        self.refresh_models_cache();
+                        self.present();
+                    }
+                    ModelBtnAction::Import(id) => {
+                        if let Some(src_dir) = pick_folder_dialog(
+                            self.hwnd,
+                            w!("选择本地模型目录（支持直接选已有 models 文件夹）"),
+                        ) {
+                            match import_local_model(&self.models_dir, &id, &src_dir) {
+                                Ok(msg) => {
+                                    self.refresh_models_cache();
+                                    if self.loaded_model_id.is_none()
+                                        && self.loading_model_id.is_none()
+                                    {
+                                        self.activate_model(&id);
+                                    } else {
+                                        self.on_notice(msg, 2.4);
+                                    }
+                                }
+                                Err(err) => self.on_warning(err, 3.2),
+                            }
+                        }
+                    }
+                    ModelBtnAction::Activate(id) => self.activate_model(&id),
+                    ModelBtnAction::Unload(_) => self.asr_worker.unload_model(),
+                    ModelBtnAction::Delete(id) => {
+                        let confirmed = self
+                            .confirm_delete
+                            .as_ref()
+                            .map(|(cid, _)| cid == &id)
+                            .unwrap_or(false);
+                        if confirmed {
+                            self.confirm_delete = None;
+                            self.asr_worker.delete_model(id, self.models_dir.clone());
+                        } else {
+                            self.confirm_delete =
+                                Some((id, Instant::now() + Duration::from_secs(3)));
+                            self.ensure_animating();
+                        }
+                    }
+                    ModelBtnAction::CycleMirror => {
+                        self.config.model_mirror =
+                            next_mirror(&self.config.model_mirror).to_string();
+                        self.save_config();
+                        self.present();
+                    }
+                }
+                return;
+            }
+        }
+
         for &(idx, rect) in &self.hits.history_rows {
             if rect.contains(x, y) {
                 if let Some(item) = self.history.get(idx) {
@@ -1339,7 +1966,23 @@ impl IslandApp {
             return;
         }
 
-        if self.config.enable_udp_control
+        if self.models_open {
+            self.toggle_models();
+            return;
+        }
+
+        if self.config.is_standalone()
+            && self.state == IslandState::Idle
+            && !self.history_open
+            && self.loaded_model_id.is_none()
+            && self.loading_model_id.is_none()
+        {
+            self.toggle_models();
+            return;
+        }
+
+        if !self.config.is_standalone()
+            && self.config.enable_udp_control
             && matches!(self.state, IslandState::Idle | IslandState::Recording)
             && !self.history_open
         {
@@ -1827,14 +2470,14 @@ pub fn set_autostart(enabled: bool) -> bool {
     }
 }
 
-fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
+fn pick_folder_dialog(owner: HWND, title: PCWSTR) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let mut opts = dialog.GetOptions().ok()?;
         opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
         dialog.SetOptions(opts).ok()?;
-        dialog.SetTitle(w!("选择 CapsWriter-Offline 安装目录")).ok()?;
+        dialog.SetTitle(title).ok()?;
         dialog.Show(owner).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -1925,6 +2568,11 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
         history: &history,
         history_open: false,
         history_scroll: 0,
+        models_open: false,
+        model_rows: &[],
+        model_mirror_label: "国内加速镜像",
+        model_total_disk: "2.27 GB",
+        confirm_delete_id: None,
         cur_pill_w: 222.0,
         cur_pill_h: 40.0,
         cur_opacity: 1.0,
@@ -2039,6 +2687,100 @@ pub fn render_qc_snapshots(out_dir: &Path) -> windows::core::Result<()> {
     renderer.render_to_surface(&snap_long);
     renderer.save_preview_bmp(&out_dir.join("rust_05_long_scroll.bmp"), 248, 250, 252, 276.0);
 
+    // 6. Models Manager Drawer (Dark & Light) showing active, downloading, installed, and Phase-2 rows
+    let sample_models = vec![
+        ModelRowState {
+            id: "qwen3-asr-1.7b-q5".into(),
+            name: "Qwen3-ASR 1.7B (Q5_K)".into(),
+            tag: "GPU 旗舰 · 精度最高".into(),
+            approx_mb: 1861,
+            engine_ready: true,
+            installed: true,
+            disk_bytes: 1_952_000_000,
+            is_active: true,
+            is_loading: false,
+            download_progress: None,
+            download_label: String::new(),
+        },
+        ModelRowState {
+            id: "qwen3-asr-1.7b-q4".into(),
+            name: "Qwen3-ASR 1.7B (Q4_K)".into(),
+            tag: "GPU 推荐 · 省显存".into(),
+            approx_mb: 1345,
+            engine_ready: true,
+            installed: false,
+            disk_bytes: 0,
+            is_active: false,
+            is_loading: false,
+            download_progress: Some(0.64),
+            download_label: "64% · 14.8 MB/s".into(),
+        },
+        ModelRowState {
+            id: "sensevoice-small".into(),
+            name: "SenseVoice-Small".into(),
+            tag: "CPU / GPU 极速轻量".into(),
+            approx_mb: 414,
+            engine_ready: true,
+            installed: true,
+            disk_bytes: 434_000_000,
+            is_active: false,
+            is_loading: false,
+            download_progress: None,
+            download_label: String::new(),
+        },
+        ModelRowState {
+            id: "fun-asr-nano".into(),
+            name: "Fun-ASR-Nano".into(),
+            tag: "均衡 · Phase 2 即将支持".into(),
+            approx_mb: 796,
+            engine_ready: false,
+            installed: false,
+            disk_bytes: 0,
+            is_active: false,
+            is_loading: false,
+            download_progress: None,
+            download_label: String::new(),
+        },
+        ModelRowState {
+            id: "paraformer".into(),
+            name: "Paraformer + 标点".into(),
+            tag: "纯 CPU · Phase 2 即将支持".into(),
+            approx_mb: 488,
+            engine_ready: false,
+            installed: false,
+            disk_bytes: 0,
+            is_active: false,
+            is_loading: false,
+            download_progress: None,
+            download_label: String::new(),
+        },
+    ];
+    let models_card_h = 38.0 + 12.0 + sample_models.len() as f32 * MODEL_ROW_H + 36.0;
+    let snap_models_dark = RenderSnapshot {
+        state: IslandState::Idle,
+        models_open: true,
+        model_rows: &sample_models,
+        model_mirror_label: "国内加速镜像",
+        model_total_disk: "2.22 GB",
+        confirm_delete_id: Some("sensevoice-small"),
+        cur_pill_w: 118.0,
+        cur_pill_h: 34.0,
+        cur_card_prog: 1.0,
+        cur_card_w: MODELS_CARD_W,
+        cur_card_h: models_card_h,
+        ..snap_rec
+    };
+    renderer.render_to_surface(&snap_models_dark);
+    renderer.save_preview_bmp(&out_dir.join("rust_06_models_dark.bmp"), 248, 250, 252, 462.0);
+
+    let snap_models_light = RenderSnapshot {
+        theme: light,
+        confirm_delete_id: None,
+        ..snap_models_dark
+    };
+    renderer.render_to_surface(&snap_models_light);
+    renderer.save_preview_bmp(&out_dir.join("rust_07_models_light.bmp"), 19, 24, 35, 462.0);
+
     Ok(())
 }
 
@@ -2118,6 +2860,11 @@ mod tests {
             history: &[],
             history_open: false,
             history_scroll: 0,
+            models_open: false,
+            model_rows: &[],
+            model_mirror_label: "国内加速镜像",
+            model_total_disk: "0 MB",
+            confirm_delete_id: None,
             cur_pill_w: 112.0,
             cur_pill_h: 28.0,
             cur_opacity: 0.8,

@@ -1,6 +1,7 @@
 //! Direct2D + DirectWrite high-DPI layered renderer for CapsWriter-Island.
 
-use crate::audio_meter::BAR_COUNT;
+use crate::audio_capture::BAR_COUNT;
+use crate::model_manager::{format_bytes, ModelRowState};
 use crate::theme::{rgba, with_alpha, IslandTheme};
 use std::f32::consts::PI;
 use std::fs::File;
@@ -40,12 +41,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-pub const CANVAS_W: f32 = 468.0;
-pub const CANVAS_H: f32 = 440.0;
+pub const CANVAS_W: f32 = 496.0;
+pub const CANVAS_H: f32 = 492.0;
 pub const PILL_EDGE_PAD: f32 = 14.0;
 pub const CARD_GAP: f32 = 8.0;
 pub const MAX_VISIBLE_HISTORY: usize = 7;
 pub const RESULT_BODY_MAX_H: f32 = 132.0;
+pub const MODELS_CARD_W: f32 = 456.0;
+pub const MODEL_ROW_H: f32 = 58.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandState {
@@ -125,6 +128,17 @@ impl RectF {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelBtnAction {
+    Download(String),
+    CancelDownload(String),
+    Import(String),
+    Activate(String),
+    Unload(String),
+    Delete(String),
+    CycleMirror,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HitRects {
     pub pill: RectF,
@@ -133,6 +147,7 @@ pub struct HitRects {
     pub close_btn: RectF,
     pub clear_btn: RectF,
     pub history_rows: Vec<(usize, RectF)>,
+    pub model_buttons: Vec<(ModelBtnAction, RectF)>,
 }
 
 pub struct RenderSnapshot<'a> {
@@ -153,6 +168,11 @@ pub struct RenderSnapshot<'a> {
     pub history: &'a [HistoryItem],
     pub history_open: bool,
     pub history_scroll: usize,
+    pub models_open: bool,
+    pub model_rows: &'a [ModelRowState],
+    pub model_mirror_label: &'a str,
+    pub model_total_disk: &'a str,
+    pub confirm_delete_id: Option<&'a str>,
     pub cur_pill_w: f32,
     pub cur_pill_h: f32,
     pub cur_opacity: f32,
@@ -534,10 +554,12 @@ impl D2DRenderer {
                 hits.card = card_rect;
             }
 
-            // 1. Draw attached result card or history drawer
+            // 1. Draw attached models drawer, history drawer, or result card
             if snap.cur_card_prog > 0.03 {
                 let card_alpha = snap.cur_opacity * snap.cur_card_prog;
-                if snap.history_open {
+                if snap.models_open {
+                    self.paint_models_drawer(snap, card_rect, card_alpha, &mut hits);
+                } else if snap.history_open {
                     self.paint_history_drawer(snap, card_rect, card_alpha, &mut hits);
                 } else if !snap.result_text.is_empty() {
                     self.paint_result_card(snap, card_rect, card_alpha, &mut hits);
@@ -841,7 +863,15 @@ impl D2DRenderer {
             IslandState::Notice => self.paint_pill_notice(snap, rect, opacity),
             IslandState::Warning => self.paint_pill_warning(snap, rect, opacity),
             IslandState::Idle => {
-                if snap.history_open {
+                if snap.models_open {
+                    self.draw_text(
+                        "模型管理",
+                        &self.fmt_pill_center,
+                        rect,
+                        theme.text_primary,
+                        opacity,
+                    );
+                } else if snap.history_open {
                     let title = format!("识别历史 ({})", snap.history.len());
                     self.draw_text(
                         &title,
@@ -1575,6 +1605,384 @@ impl D2DRenderer {
                 );
             }
         }
+
+        self.rt.PopAxisAlignedClip();
+    }
+
+    unsafe fn draw_pill_button(
+        &self,
+        rect: RectF,
+        label: &str,
+        bg: D2D1_COLOR_F,
+        fg: D2D1_COLOR_F,
+        opacity: f32,
+    ) {
+        if let Some(b) = self.brush(bg, opacity) {
+            self.rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect.to_d2d(),
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                &b,
+            );
+        }
+        self.draw_text(label, &self.fmt_meta_center, rect, fg, opacity);
+    }
+
+    unsafe fn paint_models_drawer(
+        &self,
+        snap: &RenderSnapshot<'_>,
+        rect: RectF,
+        opacity: f32,
+        hits: &mut HitRects,
+    ) {
+        let radius = 16.0;
+        let theme = snap.theme;
+        self.draw_soft_shadow(rect, radius, theme.shadow, false, opacity);
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        if let Some(bg) = self.brush(theme.card_bg, opacity) {
+            self.rt.FillRoundedRectangle(&rr, &bg);
+        }
+        if let Some(bd) = self.brush(theme.card_border, opacity) {
+            self.rt.DrawRoundedRectangle(&rr, &bd, 1.0, None);
+        }
+
+        self.rt.PushAxisAlignedClip(
+            &rect.adjusted(1.0, 1.0, -1.0, -1.0).to_d2d(),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+
+        let header_h = 38.0;
+        self.draw_text(
+            "本地离线语音模型 · 下载 / 切换 / 删除",
+            &self.fmt_meta,
+            RectF::new(rect.x + 16.0, rect.y, rect.w - 60.0, header_h),
+            theme.text_muted,
+            opacity,
+        );
+
+        // Close button
+        let close_rect = RectF::new(rect.right() - 34.0, rect.y + 8.0, 22.0, 22.0);
+        hits.close_btn = close_rect;
+        if close_rect.contains(snap.hover_x, snap.hover_y) {
+            if let Some(b) = self.brush(theme.button_hover_bg, opacity) {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: close_rect.to_d2d(),
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    &b,
+                );
+            }
+        }
+        self.draw_text("×", &self.fmt_badge, close_rect, theme.text_secondary, opacity);
+
+        if let Some(div) = self.brush(theme.divider, opacity) {
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: rect.x + 14.0,
+                    y: rect.y + header_h,
+                },
+                D2D_POINT_2F {
+                    x: rect.right() - 14.0,
+                    y: rect.y + header_h,
+                },
+                &div,
+                1.0,
+                None,
+            );
+        }
+
+        let mut y = rect.y + header_h + 6.0;
+        for row in snap.model_rows {
+            let row_rect = RectF::new(rect.x + 10.0, y, rect.w - 20.0, MODEL_ROW_H - 4.0);
+            let is_confirm_del = snap.confirm_delete_id == Some(row.id.as_str());
+
+            // Subtle row container tint when active or hovered
+            let row_bg = if row.is_active {
+                Some(with_alpha(theme.accent_success, 0.10))
+            } else if row_rect.contains(snap.hover_x, snap.hover_y) {
+                Some(theme.hover_row_bg)
+            } else {
+                None
+            };
+            if let Some(col) = row_bg {
+                if let Some(b) = self.brush(col, opacity) {
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: row_rect.to_d2d(),
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        &b,
+                    );
+                }
+            }
+
+            // Status dot on left
+            let dot_col = if row.is_active {
+                theme.accent_success
+            } else if row.download_progress.is_some() || row.is_loading {
+                theme.accent_transcribing
+            } else if row.installed {
+                theme.text_secondary
+            } else {
+                theme.divider
+            };
+            if let Some(b) = self.brush(dot_col, opacity) {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: row_rect.x + 14.0,
+                            y: row_rect.y + 18.0,
+                        },
+                        radiusX: 3.4,
+                        radiusY: 3.4,
+                    },
+                    &b,
+                );
+            }
+
+            // Model title + size subtitle
+            let text_x = row_rect.x + 25.0;
+            let text_w = row_rect.w - 146.0;
+            let title_col = if row.engine_ready {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            };
+            self.draw_text(
+                &row.name,
+                &self.fmt_pill,
+                RectF::new(text_x, row_rect.y + 5.0, text_w, 22.0),
+                title_col,
+                opacity,
+            );
+
+            if let Some(prog) = row.download_progress {
+                // Live download progress bar + speed label
+                let bar_w = (text_w - 6.0).max(80.0);
+                let bar_y = row_rect.y + 30.0;
+                if let Some(tb) = self.brush(theme.divider, 0.9 * opacity) {
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: RectF::new(text_x, bar_y, bar_w, 4.0).to_d2d(),
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        &tb,
+                    );
+                }
+                let fill_w = (bar_w * prog.clamp(0.02, 1.0)).max(6.0);
+                if let Some(fb) = self.brush(theme.accent_transcribing, opacity) {
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: RectF::new(text_x, bar_y, fill_w, 4.0).to_d2d(),
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        &fb,
+                    );
+                }
+                self.draw_text(
+                    &row.download_label,
+                    &self.fmt_meta,
+                    RectF::new(text_x, row_rect.y + 35.0, text_w, 16.0),
+                    theme.accent_transcribing,
+                    opacity,
+                );
+            } else {
+                let size_txt = if row.installed && row.disk_bytes > 0 {
+                    format_bytes(row.disk_bytes)
+                } else {
+                    format!("~{} MB", row.approx_mb)
+                };
+                let sub = if row.is_active {
+                    format!("✓ 使用中 · {} · {}", size_txt, row.tag)
+                } else if row.is_loading {
+                    format!("正在加载模型与预热... · {}", size_txt)
+                } else if row.installed {
+                    format!("已安装 · {} · {}", size_txt, row.tag)
+                } else {
+                    format!("未安装 · {} · {}", size_txt, row.tag)
+                };
+                let sub_col = if row.is_active {
+                    theme.accent_success
+                } else if row.is_loading {
+                    theme.accent_transcribing
+                } else {
+                    theme.text_muted
+                };
+                self.draw_text(
+                    &sub,
+                    &self.fmt_meta,
+                    RectF::new(text_x, row_rect.y + 27.0, text_w, 20.0),
+                    sub_col,
+                    opacity,
+                );
+            }
+
+            // Right-side action buttons
+            let btn_h = 24.0;
+            let btn_y = row_rect.y + (row_rect.h - btn_h) * 0.5;
+            if !row.engine_ready {
+                let b_rect = RectF::new(row_rect.right() - 68.0, btn_y, 60.0, btn_h);
+                self.draw_pill_button(b_rect, "敬请期待", theme.badge_bg, theme.text_muted, opacity);
+            } else if row.download_progress.is_some() {
+                let b_rect = RectF::new(row_rect.right() - 56.0, btn_y, 48.0, btn_h);
+                let hov = b_rect.contains(snap.hover_x, snap.hover_y);
+                self.draw_pill_button(
+                    b_rect,
+                    "取消",
+                    with_alpha(theme.accent_recording, if hov { 0.30 } else { 0.18 }),
+                    theme.accent_recording,
+                    opacity,
+                );
+                hits.model_buttons
+                    .push((ModelBtnAction::CancelDownload(row.id.clone()), b_rect));
+            } else if row.is_loading {
+                let b_rect = RectF::new(row_rect.right() - 66.0, btn_y, 58.0, btn_h);
+                self.draw_pill_button(
+                    b_rect,
+                    "加载中",
+                    with_alpha(theme.accent_transcribing, 0.18),
+                    theme.accent_transcribing,
+                    opacity,
+                );
+            } else if row.installed {
+                // Delete button (far right)
+                let del_w = if is_confirm_del { 56.0 } else { 44.0 };
+                let del_rect = RectF::new(row_rect.right() - del_w - 6.0, btn_y, del_w, btn_h);
+                let del_hov = del_rect.contains(snap.hover_x, snap.hover_y);
+                let (del_bg, del_fg, del_lbl) = if is_confirm_del {
+                    (
+                        with_alpha(theme.accent_recording, if del_hov { 0.42 } else { 0.28 }),
+                        theme.accent_recording,
+                        "确认删?",
+                    )
+                } else {
+                    (
+                        if del_hov {
+                            with_alpha(theme.accent_recording, 0.20)
+                        } else {
+                            theme.button_bg
+                        },
+                        if del_hov {
+                            theme.accent_recording
+                        } else {
+                            theme.text_secondary
+                        },
+                        "删除",
+                    )
+                };
+                self.draw_pill_button(del_rect, del_lbl, del_bg, del_fg, opacity);
+                hits.model_buttons
+                    .push((ModelBtnAction::Delete(row.id.clone()), del_rect));
+
+                // Switch / Unload button (left of Delete)
+                let act_w = 48.0;
+                let act_rect = RectF::new(del_rect.x - act_w - 6.0, btn_y, act_w, btn_h);
+                let act_hov = act_rect.contains(snap.hover_x, snap.hover_y);
+                if row.is_active {
+                    let bg = if act_hov {
+                        theme.button_hover_bg
+                    } else {
+                        theme.button_bg
+                    };
+                    self.draw_pill_button(act_rect, "卸载", bg, theme.text_secondary, opacity);
+                    hits.model_buttons
+                        .push((ModelBtnAction::Unload(row.id.clone()), act_rect));
+                } else {
+                    let bg = with_alpha(theme.accent_success, if act_hov { 0.34 } else { 0.20 });
+                    self.draw_pill_button(act_rect, "切换", bg, theme.accent_success, opacity);
+                    hits.model_buttons
+                        .push((ModelBtnAction::Activate(row.id.clone()), act_rect));
+                }
+            } else {
+                // Not installed: Import (right) + Download (left)
+                let imp_rect = RectF::new(row_rect.right() - 50.0, btn_y, 44.0, btn_h);
+                let imp_hov = imp_rect.contains(snap.hover_x, snap.hover_y);
+                self.draw_pill_button(
+                    imp_rect,
+                    "导入",
+                    if imp_hov {
+                        theme.button_hover_bg
+                    } else {
+                        theme.button_bg
+                    },
+                    theme.text_secondary,
+                    opacity,
+                );
+                hits.model_buttons
+                    .push((ModelBtnAction::Import(row.id.clone()), imp_rect));
+
+                let dl_rect = RectF::new(imp_rect.x - 54.0, btn_y, 48.0, btn_h);
+                let dl_hov = dl_rect.contains(snap.hover_x, snap.hover_y);
+                self.draw_pill_button(
+                    dl_rect,
+                    "下载",
+                    with_alpha(theme.accent_transcribing, if dl_hov { 0.36 } else { 0.22 }),
+                    theme.accent_transcribing,
+                    opacity,
+                );
+                hits.model_buttons
+                    .push((ModelBtnAction::Download(row.id.clone()), dl_rect));
+            }
+
+            y += MODEL_ROW_H;
+        }
+
+        // Footer bar: disk usage + mirror switcher
+        let footer_y = rect.bottom() - 36.0;
+        if let Some(div) = self.brush(theme.divider, opacity) {
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: rect.x + 14.0,
+                    y: footer_y,
+                },
+                D2D_POINT_2F {
+                    x: rect.right() - 14.0,
+                    y: footer_y,
+                },
+                &div,
+                1.0,
+                None,
+            );
+        }
+
+        let disk_txt = format!("已占磁盘：{}", snap.model_total_disk);
+        self.draw_text(
+            &disk_txt,
+            &self.fmt_meta,
+            RectF::new(rect.x + 16.0, footer_y + 2.0, 170.0, 30.0),
+            theme.text_muted,
+            opacity,
+        );
+
+        let mirror_lbl = format!("下载源：{} ↻", snap.model_mirror_label);
+        let m_w = (self.measure_pill_text(&mirror_lbl) + 18.0).clamp(112.0, 175.0);
+        let mirror_rect = RectF::new(rect.right() - m_w - 14.0, footer_y + 6.0, m_w, 22.0);
+        let m_hov = mirror_rect.contains(snap.hover_x, snap.hover_y);
+        self.draw_pill_button(
+            mirror_rect,
+            &mirror_lbl,
+            if m_hov {
+                theme.button_hover_bg
+            } else {
+                theme.button_bg
+            },
+            theme.text_secondary,
+            opacity,
+        );
+        hits.model_buttons
+            .push((ModelBtnAction::CycleMirror, mirror_rect));
 
         self.rt.PopAxisAlignedClip();
     }

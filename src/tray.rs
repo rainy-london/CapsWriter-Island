@@ -22,6 +22,8 @@ pub const CMD_OPEN_HOT_SERVER: u32 = 1004;
 pub const CMD_OPEN_CFG_CLIENT: u32 = 1005;
 pub const CMD_OPEN_CFG_SERVER: u32 = 1006;
 pub const CMD_OPEN_CW_DIR: u32 = 1007;
+pub const CMD_TOGGLE_MODELS: u32 = 1008;
+pub const CMD_OPEN_APP_DIR: u32 = 1009;
 pub const CMD_RESTART_ALL: u32 = 1010;
 pub const CMD_RESTART_CLIENT: u32 = 1011;
 pub const CMD_DEMO: u32 = 1012;
@@ -41,7 +43,17 @@ pub const CMD_TOGGLE_FOLLOW_MONITOR: u32 = 1054;
 pub const CMD_TOGGLE_SOUND_CUE: u32 = 1055;
 pub const CMD_TOGGLE_PERSIST_HISTORY: u32 = 1056;
 pub const CMD_TOGGLE_AUTO_LAUNCH_CW: u32 = 1057;
+pub const CMD_TOGGLE_USE_GPU: u32 = 1058;
+pub const CMD_TOGGLE_PASTE_MODE: u32 = 1059;
 pub const CMD_SELECT_DIR: u32 = 1060;
+pub const CMD_TOGGLE_ITN: u32 = 1061;
+pub const CMD_OPEN_MODELS_DIR: u32 = 1062;
+pub const CMD_MODE_STANDALONE: u32 = 1070;
+pub const CMD_MODE_COMPANION: u32 = 1071;
+pub const CMD_HK_CAPS_HOLD: u32 = 1072;
+pub const CMD_HK_CAPS_TOGGLE: u32 = 1073;
+pub const CMD_HK_RALT_TOGGLE: u32 = 1074;
+pub const CMD_HK_X2_HOLD: u32 = 1075;
 pub const CMD_QUIT: u32 = 1099;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
