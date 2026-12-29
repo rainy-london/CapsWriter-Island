@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 An all-in-one, pure-Rust offline voice input app for Windows with a Direct2D Dynamic Island floating HUD and built-in model management. The main binary is ~3.2 MB, portable out of the box, and requires no Python installation or external runtime setup.
 
-![Demo](assets/demo.gif)
+![Demo](assets/demo_en.gif)
 
 ## Overview
 
@@ -12,13 +12,13 @@ The design and hotword format are inspired by [CapsWriter-Offline](https://githu
 
 Starting with `v1.0.0`, the entire speech recognition pipeline and floating HUD have been merged into a single standalone Rust application, so you no longer need the original Python program. When you trigger the hotkey, the app captures 16 kHz audio via WASAPI with a live waveform, runs offline inference through local ONNX Runtime (DirectML / CPU) and llama.cpp (Vulkan / CPU) libraries under `runtime/`, applies built-in phoneme hotword correction and Chinese Inverse Text Normalization (ITN), and inserts the recognized text at your cursor — all inside one process. If you still prefer running alongside an existing CapsWriter-Offline setup, you can switch back to Companion Mode from the right-click menu at any time.
 
-![States and Themes](assets/preview.png)
+![States and Themes](assets/preview_en.png)
 
 ## Offline Model Management
 
 To keep the release archive lightweight, no model weights are bundled in the zip; on first launch (or via **Model Manager** in the menu), you can download the models you want directly inside the floating drawer. The manager supports switching between mirror proxies and direct GitHub downloads (automatically honoring your Windows system proxy), importing existing local model folders (using NTFS hard links on the same drive to avoid duplicating disk space), switching models at runtime, and deleting models with two-click confirmation after unloading VRAM.
 
-![Built-in Model Manager Drawer](assets/models_manager.png)
+![Built-in Model Manager Drawer](assets/models_manager_en.png)
 
 | Model | Backend | Download Size | Notes |
 | :--- | :--- | :--- | :--- |
@@ -39,7 +39,7 @@ This repository is maintained in spare time. If newer offline ASR models are wor
 - **Local History, Multi-Monitor & Stability**: Left-clicking the pill opens the recognition history drawer, persisted to `history.json` in the app folder with configurable entry and file-size caps. Automatically follows the active window's monitor with per-monitor DPI scaling, hides while idle over fullscreen apps, and recreates Direct2D surfaces automatically after GPU driver updates, display changes, or sleep/wake.
 - **Custom Context Menu & Dual Mode**: Right-click the capsule or tray icon for a Direct2D rounded menu supporting dark and light themes plus keyboard navigation. You can switch between Standalone mode and legacy CapsWriter-Offline Companion mode from **Run Mode**; switching to Companion mode automatically unloads the in-app model to free VRAM.
 
-![Context Menu and Preferences](assets/menu_hotword.png)
+![Context Menu and Preferences](assets/menu_hotword_en.png)
 
 ## Usage
 
