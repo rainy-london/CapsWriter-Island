@@ -24,6 +24,9 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "runtime") | Out-
 Copy-Item -Force $ExePath (Join-Path $stageDir "CapsWriter-Island.exe")
 Copy-Item -Force "config.example.json" (Join-Path $stageDir "config.example.json")
 Copy-Item -Force "README.md" (Join-Path $stageDir "README.md")
+if (Test-Path "README.zh-CN.md") {
+    Copy-Item -Force "README.zh-CN.md" (Join-Path $stageDir "README.zh-CN.md")
+}
 Copy-Item -Force "LICENSE" (Join-Path $stageDir "LICENSE")
 Copy-Item -Force (Join-Path $RuntimeDir "*.dll") (Join-Path $stageDir "runtime")
 
